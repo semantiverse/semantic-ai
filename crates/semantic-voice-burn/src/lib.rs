@@ -6,6 +6,8 @@
 //! On the flex CPU backend the hot single-row streaming operations take the shared CPU kernels
 //! of [`semantic_voice_core::kernels`].
 
+#![allow(clippy::large_enum_variant)]
+
 mod error;
 mod kernels;
 mod nn;

@@ -5,8 +5,6 @@ pub mod mimi;
 pub mod seanet;
 pub mod transformer;
 
-use std::sync::Arc;
-
 use burn::tensor::Tensor;
 use burn::tensor::quantization::{QuantScheme, QuantStore, QuantValue};
 
@@ -44,10 +42,8 @@ impl Linear {
         if !quantize || !k.is_multiple_of(32) {
             return Self::new(weight, bias);
         }
-        let weight = weight.quantize_dynamic(&q8_scheme());
-        let host = quantized_host(&weight).map(Arc::new);
         Self {
-            weight: LinearWeight::Quantized { weight, host },
+            weight: LinearWeight::Quantized(quantize_q8(weight)),
             bias,
         }
     }
@@ -74,22 +70,88 @@ impl Linear {
     }
 }
 
-/// The int8 values and per-block scales of a flex quantized tensor, as stored by burn.
-#[cfg(feature = "flex")]
-fn quantized_host(weight: &Tensor<2>) -> Option<(Vec<i8>, Vec<f32>)> {
-    use burn::backend::{BackendTensor, DispatchKindConversion, Flex};
-    let dispatch = weight.clone().into_dispatch();
-    let BackendTensor::Quantized(q) =
-        <burn::tensor::DispatchTensor as DispatchKindConversion<Flex>>::try_into_backend(dispatch)
-            .ok()?
-    else {
-        return None;
-    };
-    let values = q.tensor().to_contiguous().storage::<i8>().to_vec();
-    Some((values, q.scales().to_vec()))
+/// burn's `quantize_dynamic` with [`q8_scheme`], computing the same values and scales in
+/// parallel on flex (burn's own pass is single-threaded and dominated the loading time).
+pub fn quantize_q8(weight: Tensor<2>) -> Tensor<2> {
+    #[cfg(feature = "flex")]
+    if let Some(q) = quantize_q8_flex(&weight) {
+        return q;
+    }
+    weight.quantize_dynamic(&q8_scheme())
 }
 
-#[cfg(not(feature = "flex"))]
-fn quantized_host(_: &Tensor<2>) -> Option<(Vec<i8>, Vec<f32>)> {
-    None
+#[cfg(feature = "flex")]
+fn quantize_q8_flex(weight: &Tensor<2>) -> Option<Tensor<2>> {
+    use burn::backend::{BackendTensor, DispatchKindConversion, Flex};
+    use burn::tensor::{DispatchTensor, TensorData};
+    use burn_flex::{FlexQTensor, FlexTensor};
+    use rayon::prelude::*;
+
+    let p = weight.clone().try_into_primitive::<Flex>().ok()?;
+    let [n, k] = weight.dims();
+    if !k.is_multiple_of(32) || p.dtype() != burn::tensor::DType::F32 {
+        return None;
+    }
+    let p = p.to_contiguous();
+    let x: &[f32] = p.storage::<f32>();
+    use burn::tensor::quantization::ScaleDtype;
+    // burn rounds scales up to f16 (candle's Q8_0 to the nearest).
+    let min_scale = ScaleDtype::F16.round_up(f32::MIN_POSITIVE);
+    let (values, scales): (Vec<[i8; 32]>, Vec<f32>) = x
+        .as_chunks::<32>()
+        .0
+        .par_iter()
+        .map(|block| {
+            let amax = block.iter().fold(0f32, |m, v| m.max(v.abs()));
+            // As burn: the range `2 amax` over the 254 steps of `[-127, 127]`, in f16.
+            let scale = ScaleDtype::F16.round_up(amax * 2.0 / 254.0);
+            let scale = if scale > 0.0 && scale.is_finite() {
+                scale
+            } else {
+                min_scale
+            };
+            let inv = 1.0 / scale;
+            let mut q = [0i8; 32];
+            for (q, v) in q.iter_mut().zip(block) {
+                *q = (v * inv).round().clamp(-127.0, 127.0) as i8;
+            }
+            (q, scale)
+        })
+        .unzip();
+    let values: Vec<i8> = values.into_iter().flatten().collect();
+    let tensor = FlexTensor::from_data(TensorData::new(values, [n, k]));
+    let q = FlexQTensor::new(tensor, q8_scheme(), scales, None);
+    let dispatch =
+        <DispatchTensor as DispatchKindConversion<Flex>>::from_backend(BackendTensor::Quantized(q));
+    Some(Tensor::from_dispatch(dispatch))
+}
+
+#[cfg(all(test, feature = "flex"))]
+mod tests {
+    use super::*;
+    use burn::tensor::{Device, Distribution};
+
+    /// The parallel quantizer stores exactly what burn's `quantize_dynamic` does.
+    #[test]
+    fn quantize_q8_matches_burn() {
+        let device = Device::flex();
+        let w = Tensor::<2>::random([64, 96], Distribution::Normal(0.0, 1.0), &device);
+        let w = w.slice_assign([0..1, 0..32], Tensor::zeros([1, 32], &device));
+        let ours = quantize_q8(w.clone()).dequantize().into_data();
+        let theirs = w.quantize_dynamic(&q8_scheme()).dequantize().into_data();
+        let (a, b) = (
+            ours.try_to_vec::<f32>().unwrap(),
+            theirs.try_to_vec::<f32>().unwrap(),
+        );
+        let diffs: Vec<(usize, f32, f32)> = a
+            .iter()
+            .zip(&b)
+            .enumerate()
+            .filter(|(_, (x, y))| x != y)
+            .map(|(i, (x, y))| (i, *x, *y))
+            .take(5)
+            .collect();
+        let n = a.iter().zip(&b).filter(|(x, y)| x != y).count();
+        assert!(n == 0, "{n} differ: {diffs:?}");
+    }
 }

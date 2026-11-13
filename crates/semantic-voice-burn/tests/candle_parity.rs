@@ -85,6 +85,22 @@ fn tts_english_quantized_greedy() {
         (a.len() as i64 - b.len() as i64).abs() <= 3 * 1920,
         "lengths differ a lot"
     );
+    // Both say the text.
+    let stt = candle_impl::stt::Stt::load(candle_impl::stt::SttModel::EnFr1b).unwrap();
+    let normalize = |s: &str| {
+        s.to_lowercase()
+            .chars()
+            .filter(|c| c.is_alphanumeric() || c.is_whitespace())
+            .collect::<String>()
+    };
+    for (name, samples) in [("candle", a), ("burn", b)] {
+        let text = stt
+            .transcribe(&candle_impl::Audio::new(samples, 24_000))
+            .unwrap()
+            .text;
+        println!("{name} q8 says: {text}");
+        assert_eq!(normalize(&text), normalize(TEXT), "{name}");
+    }
 }
 
 fn stt_pair(model: candle_impl::stt::SttModel, quantize: bool) {

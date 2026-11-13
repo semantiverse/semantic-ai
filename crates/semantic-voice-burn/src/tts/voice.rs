@@ -4,8 +4,6 @@ use std::path::Path;
 
 use burn::tensor::{Device, Tensor};
 
-pub use semantic_voice_core::voices::PREDEFINED_VOICES;
-
 use crate::nn::transformer::TransformerState;
 use crate::weights::Weights;
 use crate::{Error, Result};

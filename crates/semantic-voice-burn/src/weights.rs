@@ -175,16 +175,3 @@ impl Weights {
         Ok(self.entry(name)?.1.shape.clone())
     }
 }
-
-/// Builds an f32 tensor from values.
-pub fn tensor<const D: usize>(values: Vec<f32>, shape: [usize; D], device: &Device) -> Tensor<D> {
-    Tensor::from_data(TensorData::new(values, shape), device)
-}
-
-/// The values of a tensor, as f32.
-pub fn to_vec<const D: usize>(t: Tensor<D>) -> Vec<f32> {
-    t.into_data()
-        .convert::<f32>()
-        .try_into_vec::<f32>()
-        .expect("f32 data")
-}

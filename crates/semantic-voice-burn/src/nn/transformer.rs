@@ -58,11 +58,13 @@ impl TransformerState {
         self.caches.len()
     }
 
+    #[allow(dead_code)] // For saving voices, not ported yet.
     pub fn position(&self) -> usize {
         self.position
     }
 
     /// Per layer `(keys, values)` as `[batch, kv_heads, time, head_dim]`.
+    #[allow(dead_code)] // For saving voices, not ported yet.
     pub fn layer_caches(&self) -> Vec<Option<(Tensor<4>, Tensor<4>)>> {
         self.caches.iter().map(KvCache::current).collect()
     }
@@ -400,6 +402,7 @@ impl KvCache {
         }
     }
 
+    #[allow(dead_code)]
     fn current(&self) -> Option<(Tensor<4>, Tensor<4>)> {
         let (k, v) = self.buffers.as_ref()?;
         Some((

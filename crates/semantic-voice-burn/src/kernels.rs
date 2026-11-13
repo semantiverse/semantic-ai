@@ -17,6 +17,39 @@ mod flex {
         (p.dtype() == burn::tensor::DType::F32).then_some(p)
     }
 
+    /// The flex primitive of a block-quantized (blocks of 32 along rows) contiguous tensor.
+    pub fn quantized(t: &Tensor<2>) -> Option<burn_flex::FlexQTensor> {
+        use burn::backend::{BackendTensor, DispatchKindConversion};
+        let dispatch = t.clone().into_dispatch();
+        let BackendTensor::Quantized(q) =
+            <burn::tensor::DispatchTensor as DispatchKindConversion<Flex>>::try_into_backend(
+                dispatch,
+            )
+            .ok()?
+        else {
+            return None;
+        };
+        let block = q.scheme_block_size_ok();
+        (block && q.tensor().layout().contiguous_offsets() == Some((0, t.dims()[0] * t.dims()[1])))
+            .then_some(q)
+    }
+
+    trait BlockCheck {
+        fn scheme_block_size_ok(&self) -> bool;
+    }
+
+    impl BlockCheck for burn_flex::FlexQTensor {
+        fn scheme_block_size_ok(&self) -> bool {
+            use burn::backend::TensorMetadata;
+            match self.dtype() {
+                burn::tensor::DType::QFloat(scheme) => scheme.block_size().is_some_and(|b| {
+                    b.as_slice().iter().rev().copied().next() == Some(32) && b.num_elements() == 32
+                }),
+                _ => false,
+            }
+        }
+    }
+
     pub fn wrap<const D: usize>(values: Vec<f32>, shape: [usize; D]) -> Tensor<D> {
         Tensor::from_primitive::<Flex>(FlexTensor::from_data(TensorData::new(values, shape)))
     }
@@ -88,12 +121,9 @@ pub fn activate<const D: usize>(act: Activation, xs: Tensor<D>) -> Tensor<D> {
 #[derive(Debug, Clone)]
 pub enum LinearWeight {
     Dense(Tensor<2>),
-    /// burn's block-quantized tensor (Q8S, blocks of 32 along `in`), and for the CPU kernel the
-    /// same values and scales on the host.
-    Quantized {
-        weight: Tensor<2>,
-        host: Option<std::sync::Arc<(Vec<i8>, Vec<f32>)>>,
-    },
+    /// burn's block-quantized tensor (Q8S, blocks of 32 along `in`). On flex, the int8 kernel
+    /// reads its values and scales in place.
+    Quantized(Tensor<2>),
 }
 
 /// `xs · wᵀ + bias` over the last dimension.
@@ -123,14 +153,12 @@ pub fn linear<const D: usize>(
                     return flex::wrap(out, shape);
                 }
             }
-            LinearWeight::Quantized {
-                host: Some(h),
-                weight: w,
-            } => {
+            LinearWeight::Quantized(w) if flex::quantized(w).is_some() => {
+                let q = flex::quantized(w).expect("checked");
                 let n = w.dims()[0];
                 let m = semantic_voice_core::kernels::Q8Matrix {
-                    values: &h.0,
-                    scales: &h.1,
+                    values: q.tensor().storage::<i8>(),
+                    scales: q.scales(),
                     n,
                     k,
                 };
@@ -145,7 +173,7 @@ pub fn linear<const D: usize>(
     }
     let w = match weight {
         LinearWeight::Dense(w) => w.clone(),
-        LinearWeight::Quantized { weight, .. } => weight.clone(),
+        LinearWeight::Quantized(weight) => weight.clone(),
     };
     let n = w.dims()[0];
     let x2: Tensor<2> = xs.reshape([dims[..D - 1].iter().product::<usize>(), k]);

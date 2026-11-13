@@ -230,6 +230,17 @@ fn main() -> Result<()> {
     for task in args.tasks.split(',') {
         for threads in args.threads.split(',') {
             for imp in args.impls.split(',') {
+                // Let the load of the previous configuration decay (the 1-minute average lags).
+                let waited = Instant::now();
+                while load_average() > args.max_load {
+                    if waited.elapsed().as_secs() > 600 {
+                        bail!(
+                            "load average stays at {:.1}: the machine is busy",
+                            load_average()
+                        );
+                    }
+                    std::thread::sleep(std::time::Duration::from_secs(5));
+                }
                 let mut cmd = Command::new(&exe);
                 cmd.env("RAYON_NUM_THREADS", threads)
                     .args(["--child", task, "--child-impl", imp])

@@ -71,7 +71,12 @@ impl ResidualQuantizer {
         let mut residual = kernels::host(x);
         let mut codes = vec![Vec::with_capacity(self.codebooks.len()); t];
         for cb in &self.codebooks {
-            for (frame, r) in residual.chunks_exact_mut(Self::DIM).enumerate() {
+            for (frame, r) in residual
+                .as_chunks_mut::<{ Self::DIM }>()
+                .0
+                .iter_mut()
+                .enumerate()
+            {
                 let i = cb.nearest(r);
                 codes[frame].push(i as u32);
                 let e = &cb.embedding[i * Self::DIM..(i + 1) * Self::DIM];
@@ -94,14 +99,18 @@ impl Codebook {
         let usage = w.values("cluster_usage")?.0;
         let mut embedding = w.values("embedding_sum")?.0;
         for (row, u) in embedding
-            .chunks_exact_mut(ResidualQuantizer::DIM)
+            .as_chunks_mut::<{ ResidualQuantizer::DIM }>()
+            .0
+            .iter_mut()
             .zip(&usage)
         {
             let u = u.max(1e-5);
             row.iter_mut().for_each(|v| *v /= u);
         }
         let half_norms = embedding
-            .chunks_exact(ResidualQuantizer::DIM)
+            .as_chunks::<{ ResidualQuantizer::DIM }>()
+            .0
+            .iter()
             .map(|r| r.iter().map(|v| v * v).sum::<f32>() / 2.0)
             .collect();
         debug_assert_eq!(embedding.len(), bins * ResidualQuantizer::DIM);

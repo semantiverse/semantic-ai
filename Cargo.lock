@@ -2165,21 +2165,31 @@ dependencies = [
 ]
 
 [[package]]
-name = "semantic-voice-local"
+name = "semantic-voice-core"
 version = "0.1.0"
 dependencies = [
- "candle-core",
- "candle-nn",
  "hf-hub",
  "hound",
- "rand",
- "rand_distr",
- "rayon",
  "regex",
  "serde",
  "serde_json",
  "serde_yaml",
  "symphonia",
+ "thiserror 2.0.21",
+ "tracing",
+]
+
+[[package]]
+name = "semantic-voice-local"
+version = "0.1.0"
+dependencies = [
+ "candle-core",
+ "candle-nn",
+ "rand",
+ "rand_distr",
+ "rayon",
+ "semantic-voice-core",
+ "serde_json",
  "thiserror 2.0.21",
  "tracing",
 ]

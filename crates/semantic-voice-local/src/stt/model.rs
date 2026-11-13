@@ -4,82 +4,10 @@
 
 use candle_core::{D, IndexOp, Module, Result, Tensor};
 use candle_nn::{Conv1d, Conv1dConfig, Embedding, VarBuilder};
-use serde::Deserialize;
+use semantic_voice_core::stt::{Prediction, SttConfig};
 
 use crate::nn::Linear;
-use crate::nn::conv::PadMode;
-use crate::nn::mimi::{MimiConfig, ProjectedTransformerConfig};
-use crate::nn::seanet::SeanetConfig;
 use crate::nn::transformer::{FeedForward, Norm, Transformer, TransformerConfig, TransformerState};
-
-/// `config.json` of the Kyutai STT model repositories.
-#[derive(Debug, Clone, Deserialize)]
-pub struct SttConfig {
-    /// Audio codebook size.
-    pub card: usize,
-    /// Audio codebooks fed to the model.
-    pub n_q: usize,
-    pub dim: usize,
-    pub text_card: usize,
-    pub num_heads: usize,
-    pub num_layers: usize,
-    pub hidden_scale: f64,
-    pub context: usize,
-    pub max_period: f64,
-    pub extra_heads_num_heads: Option<usize>,
-    pub extra_heads_dim: Option<usize>,
-    pub stt_config: StreamingConfig,
-    pub mimi_name: String,
-    pub tokenizer_name: String,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-pub struct StreamingConfig {
-    /// How far the text stream lags behind the audio.
-    pub audio_delay_seconds: f64,
-    /// Silence fed before the audio, as during training.
-    #[serde(default)]
-    pub audio_silence_prefix_seconds: f64,
-}
-
-/// Mimi as trained for moshi (`mimi-pytorch-e351c8d8@125`).
-pub(crate) fn mimi_config() -> MimiConfig {
-    let seanet = SeanetConfig {
-        dimension: 512,
-        channels: 1,
-        n_filters: 64,
-        n_residual_layers: 1,
-        ratios: vec![8, 6, 5, 4],
-        kernel_size: 7,
-        residual_kernel_size: 3,
-        last_kernel_size: 3,
-        dilation_base: 2,
-        pad_mode: PadMode::Constant,
-        compress: 2,
-    };
-    let transformer = ProjectedTransformerConfig {
-        d_model: 512,
-        input_dimension: 512,
-        output_dimensions: vec![512],
-        num_heads: 8,
-        num_layers: 8,
-        layer_scale: 0.01,
-        context: 250,
-        max_period: 10_000.0,
-        dim_feedforward: 2048,
-    };
-    MimiConfig {
-        sample_rate: 24_000,
-        frame_rate: 12.5,
-        encoder: seanet.clone(),
-        decoder: seanet,
-        encoder_transformer: transformer.clone(),
-        decoder_transformer: transformer,
-        inner_dim: 512,
-        outer_dim: 512,
-        exact_gelu: true,
-    }
-}
 
 /// Mimi's split residual vector quantizer, encoding only: one semantic codebook, then the
 /// acoustic codebooks quantizing the same input residually.
@@ -183,13 +111,6 @@ pub(crate) struct LanguageModel {
     out_norm: Tensor,
     text_linear: Linear,
     extra_heads: Vec<Linear>,
-}
-
-/// What the language model predicts for one step.
-pub(crate) struct Prediction {
-    pub text_token: u32,
-    /// Per extra head, the probability of its first class (for the VAD heads: no speech).
-    pub extra_head_probabilities: Vec<f32>,
 }
 
 impl LanguageModel {

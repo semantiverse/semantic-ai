@@ -40,3 +40,18 @@ impl Error {
         Self::InvalidInput(msg.into())
     }
 }
+
+impl From<semantic_voice_core::Error> for Error {
+    fn from(err: semantic_voice_core::Error) -> Self {
+        use semantic_voice_core::Error as E;
+        match err {
+            E::Io(e) => Self::Io(e),
+            E::Config(e) => Self::Config(e),
+            E::Download { path, reason } => Self::Download { path, reason },
+            E::Audio(e) => Self::Audio(e),
+            E::Tokenizer(e) => Self::Tokenizer(e),
+            E::InvalidInput(e) => Self::InvalidInput(e),
+            E::VoiceCloningUnavailable => Self::VoiceCloningUnavailable,
+        }
+    }
+}

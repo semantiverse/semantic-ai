@@ -6,10 +6,10 @@ use candle_nn::{Embedding, VarBuilder};
 use rand::Rng;
 use rand_distr::{Distribution, StandardNormal};
 
-use super::config::{FlowKind, FlowLmConfig};
 use crate::nn::Linear;
 use crate::nn::kernels::Activation;
 use crate::nn::transformer::{FeedForward, Norm, Transformer, TransformerConfig, TransformerState};
+use semantic_voice_core::tts_config::{FlowKind, FlowLmConfig};
 
 /// Sampling parameters of one generated frame.
 #[derive(Debug, Clone, Copy)]

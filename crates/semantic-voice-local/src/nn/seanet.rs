@@ -2,38 +2,13 @@
 
 use candle_core::{Result, Tensor};
 use candle_nn::VarBuilder;
-use serde::Deserialize;
 
 use super::conv::{
-    Conv1dConfig, Conv1dState, ConvTranspose1dState, PadMode, StreamingConv1d,
-    StreamingConvTranspose1d,
+    Conv1dConfig, Conv1dState, ConvTranspose1dState, StreamingConv1d, StreamingConvTranspose1d,
 };
 use super::kernels::Activation;
 
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-pub struct SeanetConfig {
-    /// Channels of the latent side.
-    pub dimension: usize,
-    /// Audio channels.
-    pub channels: usize,
-    pub n_filters: usize,
-    pub n_residual_layers: usize,
-    /// Up-sampling ratios, from latent to waveform.
-    pub ratios: Vec<usize>,
-    pub kernel_size: usize,
-    pub residual_kernel_size: usize,
-    pub last_kernel_size: usize,
-    pub dilation_base: usize,
-    pub pad_mode: PadMode,
-    pub compress: usize,
-}
-
-impl SeanetConfig {
-    /// Waveform samples per latent frame.
-    pub fn hop_length(&self) -> usize {
-        self.ratios.iter().product()
-    }
-}
+pub use semantic_voice_core::codec::SeanetConfig;
 
 #[derive(Debug, Clone)]
 struct ResnetBlock {

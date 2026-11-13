@@ -10,7 +10,7 @@ use crate::{Error, Result};
 
 /// A file in a Hugging Face model repository.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct HubFile {
+pub struct HubFile {
     pub repo: String,
     pub file: String,
     pub revision: Option<String>,
@@ -79,7 +79,7 @@ impl HubFile {
 }
 
 /// Resolves a file reference (local path or `hf://` URL) to a local path.
-pub(crate) fn resolve(reference: &str) -> Result<PathBuf> {
+pub fn resolve(reference: &str) -> Result<PathBuf> {
     match HubFile::parse(reference) {
         Some(file) => file.fetch(),
         None if reference.starts_with("hf://") => Err(Error::config(format!(

@@ -4,110 +4,97 @@ use std::collections::BTreeMap;
 
 use serde::Deserialize;
 
-use crate::nn::mimi::{MimiConfig, ProjectedTransformerConfig};
-use crate::nn::seanet::SeanetConfig;
+use crate::codec::{MimiConfig, ProjectedTransformerConfig, SeanetConfig};
 use crate::{Error, Result};
 
 /// The configs shipped with upstream Pocket TTS (MIT licensed), by model name.
 const BUILTIN: &[(&str, &str)] = &[
-    ("english", include_str!("../../configs/tts/english.yaml")),
+    ("english", include_str!("../configs/tts/english.yaml")),
     (
         "english_2026-01",
-        include_str!("../../configs/tts/english_2026-01.yaml"),
+        include_str!("../configs/tts/english_2026-01.yaml"),
     ),
     (
         "english_2026-04",
-        include_str!("../../configs/tts/english_2026-04.yaml"),
+        include_str!("../configs/tts/english_2026-04.yaml"),
     ),
     (
         "english_2026-04_24l",
-        include_str!("../../configs/tts/english_2026-04_24l.yaml"),
+        include_str!("../configs/tts/english_2026-04_24l.yaml"),
     ),
     (
         "english_2026-09",
-        include_str!("../../configs/tts/english_2026-09.yaml"),
+        include_str!("../configs/tts/english_2026-09.yaml"),
     ),
     (
         "english_2026-09_2",
-        include_str!("../../configs/tts/english_2026-09_2.yaml"),
+        include_str!("../configs/tts/english_2026-09_2.yaml"),
     ),
     (
         "english_2026-09_24l",
-        include_str!("../../configs/tts/english_2026-09_24l.yaml"),
+        include_str!("../configs/tts/english_2026-09_24l.yaml"),
     ),
     (
         "english_2026-10",
-        include_str!("../../configs/tts/english_2026-10.yaml"),
+        include_str!("../configs/tts/english_2026-10.yaml"),
     ),
     (
         "english_drifting_26-09",
-        include_str!("../../configs/tts/english_drifting_26-09.yaml"),
+        include_str!("../configs/tts/english_drifting_26-09.yaml"),
     ),
     (
         "english_18m_2026-10",
-        include_str!("../../configs/tts/english_18m_2026-10.yaml"),
+        include_str!("../configs/tts/english_18m_2026-10.yaml"),
     ),
     (
         "english_18m_refl_2026-10",
-        include_str!("../../configs/tts/english_18m_refl_2026-10.yaml"),
+        include_str!("../configs/tts/english_18m_refl_2026-10.yaml"),
     ),
     (
         "english_7m_2026-10",
-        include_str!("../../configs/tts/english_7m_2026-10.yaml"),
+        include_str!("../configs/tts/english_7m_2026-10.yaml"),
     ),
     (
         "english_7m_refl_2026-10",
-        include_str!("../../configs/tts/english_7m_refl_2026-10.yaml"),
+        include_str!("../configs/tts/english_7m_refl_2026-10.yaml"),
     ),
     (
         "english_2m_2026-10",
-        include_str!("../../configs/tts/english_2m_2026-10.yaml"),
+        include_str!("../configs/tts/english_2m_2026-10.yaml"),
     ),
     (
         "english_2m_refl_2026-10",
-        include_str!("../../configs/tts/english_2m_refl_2026-10.yaml"),
+        include_str!("../configs/tts/english_2m_refl_2026-10.yaml"),
     ),
-    ("french", include_str!("../../configs/tts/french.yaml")),
-    (
-        "french_24l",
-        include_str!("../../configs/tts/french_24l.yaml"),
-    ),
-    ("german", include_str!("../../configs/tts/german.yaml")),
-    (
-        "german_24l",
-        include_str!("../../configs/tts/german_24l.yaml"),
-    ),
-    ("italian", include_str!("../../configs/tts/italian.yaml")),
+    ("french", include_str!("../configs/tts/french.yaml")),
+    ("french_24l", include_str!("../configs/tts/french_24l.yaml")),
+    ("german", include_str!("../configs/tts/german.yaml")),
+    ("german_24l", include_str!("../configs/tts/german_24l.yaml")),
+    ("italian", include_str!("../configs/tts/italian.yaml")),
     (
         "italian_24l",
-        include_str!("../../configs/tts/italian_24l.yaml"),
+        include_str!("../configs/tts/italian_24l.yaml"),
     ),
-    (
-        "portuguese",
-        include_str!("../../configs/tts/portuguese.yaml"),
-    ),
+    ("portuguese", include_str!("../configs/tts/portuguese.yaml")),
     (
         "portuguese_24l",
-        include_str!("../../configs/tts/portuguese_24l.yaml"),
+        include_str!("../configs/tts/portuguese_24l.yaml"),
     ),
-    ("spanish", include_str!("../../configs/tts/spanish.yaml")),
+    ("spanish", include_str!("../configs/tts/spanish.yaml")),
     (
         "spanish_24l",
-        include_str!("../../configs/tts/spanish_24l.yaml"),
+        include_str!("../configs/tts/spanish_24l.yaml"),
     ),
-    ("dutch", include_str!("../../configs/tts/dutch.yaml")),
-    (
-        "dutch_24l",
-        include_str!("../../configs/tts/dutch_24l.yaml"),
-    ),
+    ("dutch", include_str!("../configs/tts/dutch.yaml")),
+    ("dutch_24l", include_str!("../configs/tts/dutch_24l.yaml")),
 ];
 
-/// Names of the built-in models, for [`super::Tts::load`].
+/// Names of the built-in models.
 pub fn builtin_models() -> impl Iterator<Item = &'static str> {
     BUILTIN.iter().map(|(name, _)| *name)
 }
 
-pub(crate) fn builtin_config(name: &str) -> Result<TtsConfig> {
+pub fn builtin_config(name: &str) -> Result<TtsConfig> {
     let (_, yaml) = BUILTIN.iter().find(|(n, _)| *n == name).ok_or_else(|| {
         let available = builtin_models().collect::<Vec<_>>().join(", ");
         Error::config(format!("unknown model {name:?}, available: {available}"))
@@ -255,7 +242,7 @@ pub struct QuantizerConfig {
 }
 
 impl CodecConfig {
-    pub(crate) fn mimi(&self) -> MimiConfig {
+    pub fn mimi(&self) -> MimiConfig {
         let decoder = self
             .decoder_seanet
             .clone()

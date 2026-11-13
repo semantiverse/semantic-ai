@@ -26,19 +26,18 @@
 //!
 //! [candle]: https://github.com/huggingface/candle
 
-mod audio;
 mod error;
-mod hub;
 mod nn;
-mod tokenizer;
 
 pub mod stt;
 pub mod tts;
 
-pub use audio::{Audio, Resampler, resample};
 pub use candle_core::Device;
 pub use error::{Error, Result};
-pub use tokenizer::Tokenizer;
+pub use semantic_voice_core::{Audio, Resampler, Tokenizer, resample};
+
+/// Pure-Rust parts shared with other tensor libraries.
+use semantic_voice_core::{hub, tokenizer};
 
 /// The examples of the README compile.
 #[cfg(doctest)]

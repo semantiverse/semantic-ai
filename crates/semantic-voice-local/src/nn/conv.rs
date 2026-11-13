@@ -8,16 +8,8 @@ use candle_core::{D, DType, Result, Tensor};
 
 use super::kernels;
 use candle_nn::VarBuilder;
-use serde::Deserialize;
 
-/// How a convolution is padded on the left before its first chunk.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Default)]
-#[serde(rename_all = "lowercase")]
-pub enum PadMode {
-    #[default]
-    Constant,
-    Replicate,
-}
+pub use semantic_voice_core::codec::PadMode;
 
 #[derive(Debug, Clone)]
 pub struct StreamingConv1d {

@@ -11,7 +11,7 @@ categories = ["multimedia::audio", "science"]
 [features]
 default = ["hub"]
 # Download models from the Hugging Face Hub.
-hub = ["dep:hf-hub"]
+hub = ["semantic-voice-core/hub"]
 # Hardware acceleration, passed through to candle.
 metal = ["candle-core/metal", "candle-nn/metal"]
 cuda = ["candle-core/cuda", "candle-nn/cuda"]
@@ -19,16 +19,11 @@ cuda = ["candle-core/cuda", "candle-nn/cuda"]
 [dependencies]
 candle-core = "0.11.1"
 candle-nn = "0.11.1"
-hf-hub = { version = "0.4.3", default-features = false, features = ["ureq"], optional = true }
-hound = "3.5"
 rand = "0.9"
 rand_distr = "0.5"
 rayon = "1"
-regex = "1"
-serde = { version = "1", features = ["derive"] }
+semantic-voice-core = { path = "../semantic-voice-core", default-features = false }
 serde_json = "1"
-serde_yaml = "0.9"
-symphonia = { version = "0.5", default-features = false, features = ["wav", "pcm", "mp3", "flac", "ogg", "vorbis"] }
 thiserror = "2"
 tracing = "0.1"
 

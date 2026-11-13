@@ -19,9 +19,7 @@
 //! # }
 //! ```
 
-mod config;
 mod flow_lm;
-mod text;
 mod voice;
 
 use std::collections::{HashMap, VecDeque};
@@ -39,11 +37,12 @@ use crate::nn::{load_mimi_weights, mmap_weights};
 use crate::tokenizer::Tokenizer;
 use crate::{Audio, Error, Result};
 
-pub use config::{TtsConfig, builtin_models};
+use semantic_voice_core::tts_config as config;
+pub use semantic_voice_core::tts_config::{TtsConfig, builtin_models};
 pub use voice::{PREDEFINED_VOICES, Voice};
 
 use flow_lm::{FlowLm, Sampling};
-use text::TextRules;
+use semantic_voice_core::text::TextRules;
 
 /// The default built-in model.
 pub const DEFAULT_MODEL: &str = "english";
@@ -166,7 +165,7 @@ fn resolve_bundle(config: &TtsConfig) -> Result<Option<(PathBuf, bool)>> {
             tracing::info!("voice cloning weights unavailable ({err}), using {fallback}");
             Ok(Some((hub::resolve(fallback)?, false)))
         }
-        (Err(err), None) => Err(err),
+        (Err(err), None) => Err(err.into()),
     }
 }
 
@@ -352,8 +351,9 @@ impl Tts {
     /// The chunks `text` is generated in: its normalized sentences, grouped up to `max_tokens`
     /// tokens per chunk.
     pub fn split_text(&self, text: &str, max_tokens: usize) -> Result<Vec<String>> {
-        self.rules
-            .split_into_chunks(&self.tokenizer, text, max_tokens)
+        Ok(self
+            .rules
+            .split_into_chunks(&self.tokenizer, text, max_tokens)?)
     }
 
     /// Synthesizes `text` with the default options.

@@ -5,6 +5,10 @@ Pure-Rust local voice: Kyutai Pocket TTS and Kyutai STT on [candle](https://gith
 - [`semantic-voice-local`](crates/semantic-voice-local): the library, with batch and streaming
   APIs for text-to-speech and speech-to-text.
 - [`semantic-voice-cli`](crates/semantic-voice-cli): `semantic-voice`, a demo command line.
+- [`semantic-voice-core`](crates/semantic-voice-core): the parts that do not depend on a tensor
+  library (tokenizer, audio, configs, CPU kernels), shared by both implementations.
+- [`semantic-voice-burn`](crates/semantic-voice-burn): the same models on burn, for evaluation.
+- [`semantic-voice-bench`](crates/semantic-voice-bench): benchmarks candle against burn.
 
 ## CLI
 
@@ -50,4 +54,15 @@ cargo test                                                   # unit tests
 cargo test --release --test models -- --ignored              # end to end, downloads models
 scripts/reference/generate.sh /tmp/fixtures                  # Python reference outputs
 PARITY_FIXTURES=/tmp/fixtures cargo test --release --test parity -- --ignored
+cargo test --release -p semantic-voice-burn --test candle_parity -- --ignored   # burn vs candle
+```
+
+## Benchmarks
+
+`semantic-voice-bench` runs both implementations on the same inputs, each configuration in its
+own process, and reports CPU-seconds per audio second (the efficiency metric), real-time factor,
+load time and peak RSS (medians after a warm-up). It refuses to run on a busy machine.
+
+```sh
+cargo run --release -p semantic-voice-bench -- --tasks tts,tts-q8,stt-1b,stt-2.6b --threads 1,2,4
 ```

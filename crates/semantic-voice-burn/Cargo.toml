@@ -15,6 +15,11 @@ hub = ["semantic-voice-core/hub"]
 flex = ["burn/flex", "dep:burn-flex"]
 # burn's deprecated ndarray CPU backend, for comparison (generic paths only).
 ndarray = ["burn/ndarray"]
+# GPUs through burn's wgpu backend on Vulkan (generic paths).
+vulkan = ["burn/vulkan", "dep:wgpu"]
+# burn's kernel fusion for the CubeCL backends (wgpu).
+fusion = ["burn/fusion"]
+autotune = ["burn/autotune"]
 
 [dependencies]
 burn = { version = "0.22.1", default-features = false, features = ["std", "extension"] }
@@ -29,7 +34,13 @@ semantic-voice-core = { path = "../semantic-voice-core", default-features = fals
 serde_json = "1"
 thiserror = "2"
 tracing = "0.1"
+wgpu = { version = "30", optional = true }
 
 [dev-dependencies]
+burn = { version = "0.22.1", default-features = false, features = ["std"] }
 semantic-voice-local = { path = "../semantic-voice-local" }
 semantic-voice-core = { path = "../semantic-voice-core" }
+
+[[example]]
+name = "gpu_info"
+required-features = ["vulkan"]

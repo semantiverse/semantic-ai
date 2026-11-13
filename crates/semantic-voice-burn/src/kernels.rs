@@ -6,19 +6,41 @@ use burn::tensor::{Bool, Device, Int, Tensor, TensorData, activation, module};
 pub use semantic_voice_core::kernels::Activation;
 
 #[cfg(feature = "flex")]
+thread_local! {
+    /// Tests compare the generic paths against the kernels on the same thread.
+    pub(crate) static FORCE_GENERIC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(feature = "flex")]
 mod flex {
+    use super::FORCE_GENERIC;
     use burn::backend::Flex;
     use burn::tensor::{Tensor, TensorData};
     pub use burn_flex::FlexTensor;
 
+    /// `SEMANTIC_VOICE_BURN_GENERIC=1` disables the kernels, to test the generic paths on CPU.
+    pub fn disabled() -> bool {
+        static DISABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        FORCE_GENERIC.with(|f| f.get())
+            || *DISABLED.get_or_init(|| {
+                std::env::var("SEMANTIC_VOICE_BURN_GENERIC").is_ok_and(|v| v == "1")
+            })
+    }
+
     /// The flex primitive of `t`, `None` on other backends.
     pub fn get<const D: usize>(t: &Tensor<D>) -> Option<FlexTensor> {
+        if disabled() {
+            return None;
+        }
         let p = t.clone().try_into_primitive::<Flex>().ok()?;
         (p.dtype() == burn::tensor::DType::F32).then_some(p)
     }
 
     /// The flex primitive of a block-quantized (blocks of 32 along rows) contiguous tensor.
     pub fn quantized(t: &Tensor<2>) -> Option<burn_flex::FlexQTensor> {
+        if disabled() {
+            return None;
+        }
         use burn::backend::{BackendTensor, DispatchKindConversion};
         let dispatch = t.clone().into_dispatch();
         let BackendTensor::Quantized(q) =
@@ -434,4 +456,104 @@ pub fn embedding(table: &Tensor<2>, ids: &[u32]) -> Tensor<3> {
             Tensor::<1, Int>::from_data(TensorData::new(ids, [n]), &device),
         )
         .reshape([1, n, d])
+}
+
+#[cfg(all(test, feature = "flex"))]
+mod tests {
+    use super::*;
+    use burn::tensor::Distribution;
+
+    fn both<T>(f: impl Fn() -> T) -> (T, T) {
+        let fast = f();
+        FORCE_GENERIC.with(|g| g.set(true));
+        let generic = f();
+        FORCE_GENERIC.with(|g| g.set(false));
+        (fast, generic)
+    }
+
+    fn diff<const D: usize>((a, b): (Tensor<D>, Tensor<D>)) -> f32 {
+        assert_eq!(a.dims(), b.dims());
+        host(a)
+            .iter()
+            .zip(host(b))
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0, f32::max)
+    }
+
+    fn rand<const D: usize>(shape: [usize; D]) -> Tensor<D> {
+        Tensor::random(shape, Distribution::Normal(0.0, 1.0), &Device::flex())
+    }
+
+    #[test]
+    fn generic_paths_match_kernels() {
+        let x = rand([1, 3, 64]);
+        let w = rand([48, 64]);
+        let b = rand([48]);
+        let dense = LinearWeight::Dense(w.clone());
+        let x1 = rand([1, 1, 64]);
+        assert!(
+            diff(both(|| linear(x1.clone(), &dense, Some(&b)))) < 1e-4,
+            "linear"
+        );
+        assert!(
+            diff(both(|| linear(x.clone(), &dense, Some(&b)))) < 1e-4,
+            "linear rows"
+        );
+        let q = LinearWeight::quantized(crate::nn::quantize_q8(w.clone()));
+        let d = diff(both(|| linear(x1.clone(), &q, None)));
+        assert!(d < 0.2, "q8 linear {d}");
+        for act in [Activation::Elu, Activation::GeluTanh, Activation::Silu] {
+            assert!(diff(both(|| activate(act, x.clone()))) < 1e-5, "{act:?}");
+        }
+        let alpha = rand([64]);
+        assert!(
+            diff(both(|| rms_norm(x.clone(), &alpha, 1e-8))) < 1e-4,
+            "rms"
+        );
+        assert!(
+            diff(both(|| layer_norm(
+                x.clone(),
+                Some(&alpha),
+                Some(&alpha.clone().mul_scalar(0.5)),
+                1e-5
+            ))) < 1e-4,
+            "ln"
+        );
+        assert!(
+            diff(both(|| layer_norm(x.clone(), None, None, 1e-6))) < 1e-4,
+            "ln plain"
+        );
+        // RoPE on a transposed view, as in attention.
+        let t = 3;
+        let (cos, sin): (Vec<f32>, Vec<f32>) = (0..t * 4)
+            .map(|i| ((i as f32).cos(), (i as f32).sin()))
+            .unzip();
+        let qv: Tensor<4> = rand([1, t, 2, 8]).swap_dims(1, 2);
+        assert!(diff(both(|| rope(qv.clone(), &cos, &sin))) < 1e-5, "rope");
+        // Attention: windowed, grouped, over views.
+        let q4: Tensor<4> = rand([1, 3, 4, 8]).swap_dims(1, 2);
+        let kbuf = rand([1, 2, 20, 8]);
+        let vbuf = rand([1, 2, 20, 8]);
+        for (position, first, n, ctx) in [(10, 3, 11, None), (10, 5, 8, Some(6)), (0, 0, 3, None)] {
+            let k = kbuf.clone().narrow(2, 2, n);
+            let v = vbuf.clone().narrow(2, 2, n);
+            let q = q4.clone().narrow(2, 0, 3.min(n));
+            let d = diff(both(|| {
+                attention(
+                    q.clone(),
+                    k.clone(),
+                    v.clone(),
+                    position + 3 - 3.min(n),
+                    first,
+                    ctx,
+                )
+            }));
+            assert!(d < 1e-4, "attention {position} {first} {n} {ctx:?}: {d}");
+        }
+        let table = rand([10, 6]);
+        assert!(
+            diff(both(|| embedding(&table, &[3, 0, 9]))) < 1e-6,
+            "embedding"
+        );
+    }
 }

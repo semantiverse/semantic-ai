@@ -186,7 +186,7 @@ impl StreamingConvTranspose1d {
         let w = w.pp("convtr");
         let weight = w.get("weight", [inp, out / groups, kernel])?;
         let depthwise = groups == inp && out == inp && groups > 1;
-        if !(groups == 1 || depthwise) || kernel < stride {
+        if !(groups == 1 || depthwise) || kernel < stride || !kernel.is_multiple_of(stride) {
             return Err(Error::config("unsupported transposed convolution"));
         }
         let tap_weight = if depthwise {
@@ -243,41 +243,141 @@ impl StreamingConvTranspose1d {
         full.narrow(2, 0, len)
     }
 
+    /// The overlap-add with tensor operations: the kernel spans `kernel / stride` blocks of
+    /// `stride` taps, block `j` of step `i` landing on outputs `(i + j) * stride..`.
     fn overlap_add_generic(&self, products: Tensor<3>, partial: Tensor<3>) -> Tensor<3> {
         let [b, _, t] = products.dims();
         let (kernel, out, s) = (self.kernel, self.out_channels, self.stride);
+        let blocks = kernel / s;
         let overlap = kernel - s;
-        let products: Tensor<4> = products.reshape([b, out, kernel, t]);
-        let len = t * s + overlap;
-        let mut acc = Tensor::<3>::zeros([b, out, len], &products.device());
-        // Tap `j` of step `i` lands on output `i * s + j`.
-        for j in 0..kernel {
-            let tap: Tensor<3> = products.clone().narrow(2, j, 1).reshape([b, out, t]);
-            // Spread with stride `s`: [b, out, t, s] with the tap in column 0.
-            let spread = Tensor::cat(
-                vec![
-                    tap.unsqueeze_dim::<4>(3),
-                    Tensor::zeros([b, out, t, s - 1], &acc.device()),
-                ],
-                3,
-            )
-            .reshape([b, out, t * s]);
-            let padded = spread.pad(
-                (j, len - t * s - j, 0, 0),
-                burn::tensor::ops::PadMode::Constant(0.0),
-            );
-            acc = acc + padded;
+        let device = products.device();
+        let products: Tensor<5> = products.reshape([b, out, blocks, s, t]);
+        let mut acc: Option<Tensor<3>> = None;
+        for j in 0..blocks {
+            let block: Tensor<3> = products
+                .clone()
+                .narrow(2, j, 1)
+                .reshape([b, out, s, t])
+                .swap_dims(2, 3)
+                .reshape([b, out, t * s]);
+            let mut parts = Vec::new();
+            if j > 0 {
+                parts.push(Tensor::zeros([b, out, j * s], &device));
+            }
+            parts.push(block);
+            if j + 1 < blocks {
+                parts.push(Tensor::zeros([b, out, (blocks - 1 - j) * s], &device));
+            }
+            let block = Tensor::cat(parts, 2);
+            acc = Some(match acc {
+                Some(acc) => acc + block,
+                None => block,
+            });
         }
-        let head = acc.clone().narrow(2, 0, overlap) + partial;
-        let acc = acc.slice_assign([0..b, 0..out, 0..overlap], head);
+        let acc = acc.expect("at least one block");
+        // The previous tail on the first outputs, the bias on the complete ones.
+        let mut head = vec![partial];
+        if t * s > overlap {
+            head.push(Tensor::zeros([b, out, t * s - overlap], &device));
+        }
+        head.push(Tensor::zeros([b, out, overlap], &device));
+        let acc = acc + Tensor::cat(head, 2);
         match &self.bias {
             Some(bias) => {
-                let mask_len = t * s;
-                let bias = bias.clone().reshape([1, out, 1]).expand([b, out, mask_len]);
-                let tail_zero = Tensor::<3>::zeros([b, out, overlap], &acc.device());
-                acc + Tensor::cat(vec![bias, tail_zero], 2)
+                let bias = bias.clone().reshape([1, out, 1]).expand([b, out, t * s]);
+                acc + Tensor::cat(vec![bias, Tensor::zeros([b, out, overlap], &device)], 2)
             }
             None => acc,
+        }
+    }
+}
+
+#[cfg(all(test, feature = "flex"))]
+mod tests {
+    use super::*;
+    use crate::kernels::FORCE_GENERIC;
+    use burn::tensor::{Device, Distribution};
+
+    fn rand<const D: usize>(shape: [usize; D]) -> Tensor<D> {
+        Tensor::random(shape, Distribution::Normal(0.0, 1.0), &Device::flex())
+    }
+
+    fn diff(a: Tensor<3>, b: Tensor<3>) -> f32 {
+        assert_eq!(a.dims(), b.dims());
+        kernels::host(a)
+            .iter()
+            .zip(kernels::host(b))
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0, f32::max)
+    }
+
+    fn run_both<S: Default>(
+        chunks: &[Tensor<3>],
+        f: impl Fn(Tensor<3>, &mut S) -> Tensor<3>,
+    ) -> f32 {
+        let go = || {
+            let mut state = S::default();
+            Tensor::cat(chunks.iter().map(|c| f(c.clone(), &mut state)).collect(), 2)
+        };
+        let fast = go();
+        FORCE_GENERIC.with(|g| g.set(true));
+        let generic = go();
+        FORCE_GENERIC.with(|g| g.set(false));
+        diff(fast, generic)
+    }
+
+    #[test]
+    fn conv_generic_matches_kernel() {
+        for (k, stride, dil, pad) in [
+            (7, 1, 1, PadMode::Constant),
+            (3, 1, 2, PadMode::Constant),
+            (8, 4, 1, PadMode::Replicate),
+            (1, 1, 1, PadMode::Constant),
+        ] {
+            let weight = rand([5, 3, k]);
+            let conv = StreamingConv1d {
+                matmul_weight: Some(weight.clone().reshape([5, 3 * k])),
+                weight,
+                bias: Some(rand([5])),
+                kernel: k,
+                stride,
+                dilation: dil,
+                groups: 1,
+                pad_mode: pad,
+            };
+            let chunks: Vec<_> = (0..3).map(|_| rand([1, 3, 8])).collect();
+            let d = run_both(&chunks, |x, s: &mut Conv1dState| {
+                conv.forward(x, s).unwrap()
+            });
+            assert!(d < 1e-4, "conv k{k} s{stride} d{dil}: {d}");
+        }
+    }
+
+    #[test]
+    fn conv_transpose_generic_matches_kernel() {
+        for (inp, out, k, s, depthwise) in
+            [(3, 4, 6, 3, false), (3, 3, 8, 4, true), (2, 5, 4, 4, false)]
+        {
+            let tap_weight = if depthwise {
+                rand([out * k, 1])
+            } else {
+                rand([out * k, inp])
+            };
+            let bias = rand([out]);
+            let conv = StreamingConvTranspose1d {
+                tap_weight,
+                bias_host: kernels::host(bias.clone()),
+                bias: Some(bias),
+                out_channels: out,
+                kernel: k,
+                stride: s,
+                depthwise,
+            };
+            let chunks: Vec<_> = (0..3).map(|_| rand([1, inp, 2])).collect();
+            let d = run_both(&chunks, |x, st: &mut ConvTranspose1dState| {
+                conv.forward(x, st)
+            });
+            assert!(d < 1e-4, "convtr {inp} {out} {k} {s}: {d}");
         }
     }
 }

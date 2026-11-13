@@ -4,6 +4,17 @@
 use semantic_voice_burn as burn_impl;
 use semantic_voice_local as candle_impl;
 
+/// The burn device: `BURN_DEVICE=vulkan` (with the `vulkan` feature) for the integrated GPU.
+fn burn_device() -> burn_impl::Device {
+    #[cfg(feature = "vulkan")]
+    if std::env::var("BURN_DEVICE").as_deref() == Ok("vulkan") {
+        let (device, info) = burn_impl::gpu::vulkan_integrated().unwrap();
+        println!("burn on {info:?}");
+        return device;
+    }
+    burn_impl::default_device()
+}
+
 const TEXT: &str = "The quick brown fox jumps over the lazy dog. It was not amused.";
 
 fn max_diff(a: &[f32], b: &[f32]) -> f32 {
@@ -28,6 +39,7 @@ fn tts_pair(model: &str, quantize: bool, temperature: f32, seed: u64) -> (Vec<f3
     let burn = burn_impl::tts::Tts::builder()
         .model(model)
         .quantize(quantize)
+        .device(burn_device())
         .build()
         .unwrap();
     let voice = burn.voice("alba").unwrap();
@@ -126,6 +138,7 @@ fn stt_pair(model: candle_impl::stt::SttModel, quantize: bool) {
     let burn = burn_impl::stt::Stt::builder()
         .model(model)
         .quantize(quantize)
+        .device(burn_device())
         .build()
         .unwrap();
     let mut s = burn.stream().unwrap();

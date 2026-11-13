@@ -13,6 +13,9 @@ mod kernels;
 mod nn;
 mod weights;
 
+#[cfg(feature = "vulkan")]
+pub mod gpu;
+
 #[doc(hidden)]
 #[cfg(feature = "flex")]
 pub mod micro;

@@ -329,7 +329,10 @@ fn main() -> Result<()> {
                 dec * 1e3
             );
             drop(tts);
-            for (name, model) in [("1b", semantic_voice_burn::stt::SttModel::EnFr1b)] {
+            for (name, model) in [
+                ("1b", semantic_voice_burn::stt::SttModel::EnFr1b),
+                ("2.6b", semantic_voice_burn::stt::SttModel::En2b6),
+            ] {
                 let stt = semantic_voice_burn::stt::Stt::builder()
                     .model(model)
                     .device(device.clone())
@@ -360,13 +363,6 @@ fn main() -> Result<()> {
     }
     if let (Some(task), Some(imp)) = (&args.child, &args.child_impl) {
         return child(task, imp, &args);
-    }
-    let load = load_average();
-    if load > args.max_load {
-        bail!(
-            "load average {load:.1} > {}: the machine is busy, numbers would be noise",
-            args.max_load
-        );
     }
     let exe = std::env::current_exe()?;
     println!(

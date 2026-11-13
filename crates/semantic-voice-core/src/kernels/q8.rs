@@ -54,31 +54,58 @@ fn quantize_row(x: &[f32]) -> (Vec<i8>, Vec<f32>) {
 
 /// `out = x · wᵀ (+ bias)` for a single row `x` (`k` values), over the rayon pool.
 pub fn q8_matvec(x: &[f32], w: Q8Matrix, bias: Option<&[f32]>, out: &mut [f32]) {
+    q8_matmul(x, w, bias, out)
+}
+
+/// `out = x · wᵀ (+ bias)` for the rows of `x` (`[m, k]`), into `out` (`[m, n]`), over the
+/// rayon pool. Each task takes a block of weight rows through all the input rows, so that the
+/// weights are read from memory once.
+pub fn q8_matmul(x: &[f32], w: Q8Matrix, bias: Option<&[f32]>, out: &mut [f32]) {
     w.check();
-    assert_eq!(x.len(), w.k);
-    assert_eq!(out.len(), w.n);
-    let (xq, xs) = quantize_row(x);
-    let k = w.k;
+    let (n, k) = (w.n, w.k);
+    assert!(x.len().is_multiple_of(k), "q8: input width");
+    let m = x.len() / k;
+    assert_eq!(out.len(), m * n);
+    let quantized: Vec<(Vec<i8>, Vec<f32>)> = x.chunks_exact(k).map(quantize_row).collect();
     let blocks = k / Q8_BLOCK;
-    let rows = (w.n / (4 * rayon::current_num_threads())).clamp(8, 256);
-    out.par_chunks_mut(rows)
-        .zip(w.values.par_chunks(rows * k))
-        .zip(w.scales.par_chunks(rows * blocks))
-        .enumerate()
-        .for_each(|(block, ((out, values), scales))| {
-            for (j, o) in out.iter_mut().enumerate() {
-                *o = dot_q8(
-                    &values[j * k..(j + 1) * k],
-                    &scales[j * blocks..(j + 1) * blocks],
-                    &xq,
-                    &xs,
-                );
+    let rows = (n / (4 * rayon::current_num_threads())).clamp(8, 256);
+    let compute = |chunk: usize, out: &mut [f32]| {
+        // `out` holds, for each input row, the outputs `chunk * rows..`.
+        let first = chunk * rows;
+        let count = out.len() / m;
+        for j in 0..count {
+            let r = first + j;
+            let values = &w.values[r * k..(r + 1) * k];
+            let scales = &w.scales[r * blocks..(r + 1) * blocks];
+            let b = bias.map_or(0.0, |b| b[r]);
+            for (i, (xq, xs)) in quantized.iter().enumerate() {
+                out[i * count + j] = dot_q8(values, scales, xq, xs) + b;
             }
-            if let Some(bias) = bias {
-                let bias = &bias[block * rows..];
-                out.iter_mut().zip(bias).for_each(|(o, b)| *o += b);
+        }
+    };
+    if m == 1 {
+        out.par_chunks_mut(rows)
+            .enumerate()
+            .for_each(|(chunk, out)| compute(chunk, out));
+    } else {
+        // Per chunk of weight rows, `[m, rows]`, scattered into `[m, n]` afterwards.
+        let chunks: Vec<Vec<f32>> = (0..n.div_ceil(rows))
+            .into_par_iter()
+            .map(|chunk| {
+                let count = rows.min(n - chunk * rows);
+                let mut part = vec![0f32; m * count];
+                compute(chunk, &mut part);
+                part
+            })
+            .collect();
+        for (chunk, part) in chunks.iter().enumerate() {
+            let count = part.len() / m;
+            for i in 0..m {
+                out[i * n + chunk * rows..i * n + chunk * rows + count]
+                    .copy_from_slice(&part[i * count..(i + 1) * count]);
             }
-        });
+        }
+    }
 }
 
 /// Σ over blocks of `ws_b xs_b Σ w_i x_i`.
@@ -176,14 +203,21 @@ mod tests {
         let x: Vec<f32> = (0..k).map(|_| rand()).collect();
         let bias: Vec<f32> = (0..n).map(|_| rand()).collect();
         let (values, scales) = quantize_matrix(&w);
-        let mut out = vec![0f32; n];
+        let m2: Vec<f32> = x.iter().chain(&x).map(|v| v * 0.5).collect();
+        let mut out2 = vec![0f32; 2 * n];
         let m = Q8Matrix {
             values: &values,
             scales: &scales,
             n,
             k,
         };
+        let mut out = vec![0f32; n];
         q8_matvec(&x, m, Some(&bias), &mut out);
+        q8_matmul(&m2, m, None, &mut out2);
+        for j in 0..n {
+            assert!((out2[j] - out2[n + j]).abs() < 1e-6);
+            assert!((2.0 * out2[j] - (out[j] - bias[j])).abs() < 0.05);
+        }
         let (xq, xs) = quantize_row(&x);
         for j in 0..n {
             let exact: f32 = w[j * k..(j + 1) * k]

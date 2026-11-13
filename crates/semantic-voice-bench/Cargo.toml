@@ -1,0 +1,21 @@
+[package]
+name = "semantic-voice-bench"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Benchmarks the candle and burn implementations on the same inputs"
+publish = false
+
+[[bin]]
+name = "semantic-voice-bench"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1"
+clap = { version = "4.6", features = ["derive"] }
+libc = "0.2"
+semantic-voice-burn = { path = "../semantic-voice-burn" }
+semantic-voice-core = { path = "../semantic-voice-core" }
+semantic-voice-local = { path = "../semantic-voice-local" }
+serde_json = "1"

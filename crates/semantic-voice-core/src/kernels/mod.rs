@@ -42,7 +42,7 @@ pub use activation::{Activation, apply_activation};
 pub use attention::{Rows, attention};
 pub use conv::{im2col, overlap_add};
 pub use matvec::matvec;
-pub use q8::{Q8_BLOCK, Q8Matrix, q8_matvec};
+pub use q8::{Q8_BLOCK, Q8Matrix, q8_matmul, q8_matvec};
 
 /// `a * b + c`, fused when the CPU supports it.
 #[inline(always)]

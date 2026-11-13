@@ -1,0 +1,35 @@
+[package]
+name = "semantic-voice-burn"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Kyutai Pocket TTS and Kyutai STT on burn: an alternative to the candle implementation, for evaluation"
+publish = false
+
+[features]
+default = ["hub", "flex"]
+# Download models from the Hugging Face Hub.
+hub = ["semantic-voice-core/hub"]
+# burn's pure-Rust CPU backend, with the CPU kernels of the streaming steps.
+flex = ["burn/flex", "dep:burn-flex"]
+# burn's deprecated ndarray CPU backend, for comparison (generic paths only).
+ndarray = ["burn/ndarray"]
+
+[dependencies]
+burn = { version = "0.22.1", default-features = false, features = ["std", "extension"] }
+burn-flex = { version = "0.22.1", optional = true }
+half = "2"
+memmap2 = "0.9"
+rand = "0.9"
+rand_distr = "0.5"
+rayon = "1"
+safetensors = "0.6"
+semantic-voice-core = { path = "../semantic-voice-core", default-features = false }
+serde_json = "1"
+thiserror = "2"
+tracing = "0.1"
+
+[dev-dependencies]
+semantic-voice-local = { path = "../semantic-voice-local" }
+semantic-voice-core = { path = "../semantic-voice-core" }

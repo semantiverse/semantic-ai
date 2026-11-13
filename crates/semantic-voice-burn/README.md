@@ -35,6 +35,8 @@ On Nix, a binary built in a dev shell with an older glibc than the system Mesa c
 Vulkan driver; run it (and, through `SV_LAUNCHER`, the harness's children) under the system
 dynamic loader: `SV_LAUNCHER="$GLIBC/ld-linux-x86-64.so.2 --library-path $GLIBC:$VULKAN_LOADER"`.
 
+Measured numbers: [BENCHMARKS.md](BENCHMARKS.md).
+
 Not ported: saving voices (`Voice::save`). Voice cloning from audio is ported but untested (it
 needs the gated weights). GPU devices are not tested.
 

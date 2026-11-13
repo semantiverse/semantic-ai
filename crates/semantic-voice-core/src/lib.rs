@@ -8,6 +8,7 @@ mod error;
 
 pub mod codec;
 pub mod hub;
+pub mod kernels;
 pub mod stt;
 pub mod text;
 pub mod tokenizer;

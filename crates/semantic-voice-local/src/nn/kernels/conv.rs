@@ -58,28 +58,17 @@ impl CustomOp2 for Im2Col {
             stride,
             dilation,
         } = *self;
-        let span = (kernel - 1) * dilation + 1;
-        if p + t < span {
+        let Some((out, len)) = semantic_voice_core::kernels::im2col(
+            previous,
+            p,
+            xs,
+            (b, c, t),
+            kernel,
+            stride,
+            dilation,
+        ) else {
             candle_core::bail!("im2col: input shorter than the kernel");
-        }
-        let len = (p + t - span) / stride + 1;
-        let mut out = vec![0f32; b * c * kernel * len];
-        let mut row = Vec::with_capacity(p + t);
-        for (i, out) in out.chunks_exact_mut(kernel * len).enumerate() {
-            row.clear();
-            row.extend_from_slice(&previous[i * p..(i + 1) * p]);
-            row.extend_from_slice(&xs[i * t..(i + 1) * t]);
-            for (j, out) in out.chunks_exact_mut(len).enumerate() {
-                let taps = &row[j * dilation..];
-                if stride == 1 {
-                    out.copy_from_slice(&taps[..len]);
-                } else {
-                    out.iter_mut()
-                        .zip(taps.iter().step_by(stride))
-                        .for_each(|(o, x)| *o = *x);
-                }
-            }
-        }
+        };
         Ok((CpuStorage::F32(out), Shape::from((b, c * kernel, len))))
     }
 }
@@ -147,20 +136,14 @@ impl CustomOp3 for OverlapAdd {
         if kernel != stride + overlap || bias.len() != channels {
             candle_core::bail!("overlap-add: inconsistent shapes");
         }
-        let complete = time * stride;
-        let len = complete + overlap;
-        let mut out = vec![0f32; batch * channels * len];
-        for (row, out) in out.chunks_exact_mut(len).enumerate() {
-            out[..complete].fill(bias[row % channels]);
-            let partial = &partial[row * overlap..(row + 1) * overlap];
-            out.iter_mut().zip(partial).for_each(|(o, p)| *o += p);
-            let products = &products[row * kernel * time..(row + 1) * kernel * time];
-            for (tap, products) in products.chunks_exact(time).enumerate() {
-                for (step, &value) in products.iter().enumerate() {
-                    out[step * stride + tap] += value;
-                }
-            }
-        }
+        let len = time * stride + overlap;
+        let out = semantic_voice_core::kernels::overlap_add(
+            products,
+            (batch, channels, time),
+            stride,
+            bias,
+            partial,
+        );
         Ok((CpuStorage::F32(out), Shape::from((batch, channels, len))))
     }
 }

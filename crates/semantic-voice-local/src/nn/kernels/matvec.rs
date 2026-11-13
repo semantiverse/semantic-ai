@@ -1,7 +1,5 @@
+use super::{contiguous, is_cpu_f32};
 use candle_core::{CpuStorage, CustomOp2, CustomOp3, Layout, Result, Shape, Tensor};
-use rayon::prelude::*;
-
-use super::{contiguous, dot, is_cpu_f32};
 
 /// `x · wᵀ (+ bias)` for a single row `x` (`[.., k]` with one row) and `w` (`[n, k]`): the
 /// products of streaming inference. They are bound by memory bandwidth, which candle leaves
@@ -39,18 +37,10 @@ impl MatVec {
             .transpose()?;
         let (n, k) = w.1.shape().dims2()?;
         let mut out = vec![0f32; n];
-        // Enough rows per task to amortize scheduling, enough tasks to balance the cores.
-        let rows = (n / (4 * rayon::current_num_threads())).clamp(8, 256);
-        out.par_chunks_mut(rows)
-            .zip(ws.par_chunks(rows * k))
-            .enumerate()
-            .for_each(|(block, (out, ws))| {
-                dot_rows(x_values, ws, out);
-                if let Some(bias) = bias {
-                    let bias = &bias[block * rows..];
-                    out.iter_mut().zip(bias).for_each(|(o, b)| *o += b);
-                }
-            });
+        if ws.len() != n * k {
+            candle_core::bail!("matvec: weight is not [{n}, {k}]");
+        }
+        semantic_voice_core::kernels::matvec(x_values, ws, bias, &mut out);
         let mut dims = x.1.shape().dims().to_vec();
         *dims.last_mut().expect("at least one dimension") = n;
         Ok((CpuStorage::F32(out), Shape::from(dims)))
@@ -88,15 +78,6 @@ impl CustomOp3 for MatVec {
         l3: &Layout,
     ) -> Result<(CpuStorage, Shape)> {
         self.run((s1, l1), (s2, l2), Some((s3, l3)))
-    }
-}
-
-with_fma! {
-    /// `out[j] = x · ws[j]` for the rows of `ws`.
-    fn dot_rows(x: &[f32], ws: &[f32], out: &mut [f32]) {
-        for (o, w) in out.iter_mut().zip(ws.chunks_exact(x.len())) {
-            *o = dot::<FMA>(x, w);
-        }
     }
 }
 

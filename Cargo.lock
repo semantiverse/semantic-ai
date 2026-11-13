@@ -2168,8 +2168,10 @@ dependencies = [
 name = "semantic-voice-core"
 version = "0.1.0"
 dependencies = [
+ "half",
  "hf-hub",
  "hound",
+ "rayon",
  "regex",
  "serde",
  "serde_json",

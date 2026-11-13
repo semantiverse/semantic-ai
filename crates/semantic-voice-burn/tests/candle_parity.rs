@@ -68,11 +68,14 @@ fn tts_english_greedy() {
     check_tts("english", false, 0.0, 1e-2);
 }
 
-/// Same seed, same noise: the sampled latents follow the same trajectory.
+/// Same seed, same noise: the sampled latents follow the same trajectory. On a GPU the
+/// matmul kernels (chosen by autotune) round differently, which sampling amplifies: same
+/// length, looser bound.
 #[test]
 #[ignore = "downloads models"]
 fn tts_english_seeded() {
-    check_tts("english", false, 0.3, 1e-2);
+    let gpu = std::env::var("BURN_DEVICE").is_ok_and(|d| d == "vulkan");
+    check_tts("english", false, 0.3, if gpu { 3e-2 } else { 1e-2 });
 }
 
 #[test]

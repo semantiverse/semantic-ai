@@ -288,12 +288,6 @@ fn main() -> Result<()> {
                     v["peak_rss_mb"].as_f64().unwrap_or(f64::NAN),
                     audio,
                 );
-                if load_average() > args.max_load + 1.0 {
-                    eprintln!(
-                        "warning: load average rose to {:.1} during the run",
-                        load_average()
-                    );
-                }
             }
         }
     }

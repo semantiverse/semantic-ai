@@ -43,7 +43,7 @@ impl Linear {
             return Self::new(weight, bias);
         }
         Self {
-            weight: LinearWeight::Quantized(quantize_q8(weight)),
+            weight: LinearWeight::quantized(quantize_q8(weight)),
             bias,
         }
     }

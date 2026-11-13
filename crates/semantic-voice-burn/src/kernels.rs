@@ -121,9 +121,23 @@ pub fn activate<const D: usize>(act: Activation, xs: Tensor<D>) -> Tensor<D> {
 #[derive(Debug, Clone)]
 pub enum LinearWeight {
     Dense(Tensor<2>),
-    /// burn's block-quantized tensor (Q8S, blocks of 32 along `in`). On flex, the int8 kernel
-    /// reads its values and scales in place.
+    /// burn's block-quantized tensor (Q8S, blocks of 32 along `in`).
     Quantized(Tensor<2>),
+    /// The same on flex, as its primitive, which the int8 kernel reads in place. Held directly:
+    /// cloning a quantized `Tensor` (as every operation on it does) copies its scales.
+    #[cfg(feature = "flex")]
+    FlexQuantized(std::sync::Arc<burn_flex::FlexQTensor>),
+}
+
+impl LinearWeight {
+    /// Wraps a quantized tensor, as its flex primitive when it can take the int8 kernel.
+    pub fn quantized(weight: Tensor<2>) -> Self {
+        #[cfg(feature = "flex")]
+        if let Some(q) = flex::quantized(&weight) {
+            return Self::FlexQuantized(std::sync::Arc::new(q));
+        }
+        Self::Quantized(weight)
+    }
 }
 
 /// `xs · wᵀ + bias` over the last dimension.
@@ -153,9 +167,8 @@ pub fn linear<const D: usize>(
                     return flex::wrap(out, shape);
                 }
             }
-            LinearWeight::Quantized(w) if flex::quantized(w).is_some() => {
-                let q = flex::quantized(w).expect("checked");
-                let n = w.dims()[0];
+            LinearWeight::FlexQuantized(q) => {
+                let n = q.tensor().layout().shape().dims::<2>()[0];
                 let m = semantic_voice_core::kernels::Q8Matrix {
                     values: q.tensor().storage::<i8>(),
                     scales: q.scales(),
@@ -174,6 +187,15 @@ pub fn linear<const D: usize>(
     let w = match weight {
         LinearWeight::Dense(w) => w.clone(),
         LinearWeight::Quantized(weight) => weight.clone(),
+        #[cfg(feature = "flex")]
+        LinearWeight::FlexQuantized(q) => {
+            use burn::backend::{BackendTensor, DispatchKindConversion, Flex};
+            Tensor::from_dispatch(<burn::tensor::DispatchTensor as DispatchKindConversion<
+                Flex,
+            >>::from_backend(BackendTensor::Quantized(
+                q.as_ref().clone(),
+            )))
+        }
     };
     let n = w.dims()[0];
     let x2: Tensor<2> = xs.reshape([dims[..D - 1].iter().product::<usize>(), k]);

@@ -79,12 +79,8 @@ pub fn vulkan_integrated() -> Result<(Device, GpuInfo)> {
 }
 
 fn pollster_block_on<F: std::future::Future>(f: F) -> F::Output {
-    use std::task::{Context, Poll, Wake, Waker};
-    struct Noop;
-    impl Wake for Noop {
-        fn wake(self: std::sync::Arc<Self>) {}
-    }
-    let waker = Waker::from(std::sync::Arc::new(Noop));
+    use std::task::{Context, Poll, Waker};
+    let waker = Waker::noop().clone();
     let mut cx = Context::from_waker(&waker);
     let mut f = std::pin::pin!(f);
     loop {

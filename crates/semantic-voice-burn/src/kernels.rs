@@ -108,6 +108,19 @@ mod flex {
     }
 }
 
+/// Whether `t` lives on the flex CPU backend (with the kernels enabled).
+pub fn is_flex<const D: usize>(t: &Tensor<D>) -> bool {
+    #[cfg(feature = "flex")]
+    {
+        flex::get(t).is_some()
+    }
+    #[cfg(not(feature = "flex"))]
+    {
+        let _ = t;
+        false
+    }
+}
+
 /// Values of a tensor, as f32 on the host.
 pub fn host<const D: usize>(t: Tensor<D>) -> Vec<f32> {
     t.into_data()
@@ -143,6 +156,10 @@ pub fn activate<const D: usize>(act: Activation, xs: Tensor<D>) -> Tensor<D> {
 #[derive(Debug, Clone)]
 pub enum LinearWeight {
     Dense(Tensor<2>),
+    /// `[in, out]`, materialized once: GPU matmuls of a row by a transposed view are several
+    /// times slower than by a contiguous matrix. Dense, or quantized in blocks of 32 along
+    /// `out` (on wgpu, a quantized matrix used through a transposed view is far slower still).
+    Transposed(Tensor<2>),
     /// burn's block-quantized tensor (Q8S, blocks of 32 along `in`).
     Quantized(Tensor<2>),
     /// The same on flex, as its primitive, which the int8 kernel reads in place. Held directly:
@@ -206,8 +223,20 @@ pub fn linear<const D: usize>(
             _ => {}
         }
     }
+    if let LinearWeight::Transposed(wt) = weight {
+        let n = wt.dims()[1];
+        let x2: Tensor<2> = xs.reshape([dims[..D - 1].iter().product::<usize>(), k]);
+        let mut y = x2.matmul(wt.clone());
+        if let Some(b) = bias {
+            y = y + b.clone().unsqueeze::<2>();
+        }
+        let mut shape = dims;
+        shape[D - 1] = n;
+        return y.reshape(shape);
+    }
     let w = match weight {
         LinearWeight::Dense(w) => w.clone(),
+        LinearWeight::Transposed(_) => unreachable!("handled above"),
         LinearWeight::Quantized(weight) => weight.clone(),
         #[cfg(feature = "flex")]
         LinearWeight::FlexQuantized(q) => {
@@ -264,6 +293,15 @@ pub fn attention(
     } else {
         (k, v)
     };
+    let visible = |qi: usize, ki: usize| ki <= qi && context.is_none_or(|c| qi - ki < c);
+    if n > 0
+        && (position..position + t)
+            .all(|qi| visible(qi, first_key) && visible(qi, first_key + n - 1))
+    {
+        // Every query sees every key (single steps over a cache trimmed to the window): burn's
+        // fused attention, one kernel on the CubeCL backends.
+        return module::attention(q, k, v, None, None, Default::default()).swap_dims(1, 2);
+    }
     let scores = q
         .matmul(k.swap_dims(2, 3))
         .mul_scalar((d as f64).powf(-0.5));
@@ -282,7 +320,12 @@ pub fn attention(
 
 /// Interleaved rotary embedding (`rope_i`): pairs `(x[2i], x[2i+1])` rotated by
 /// `positions[t] * inv_freq[i]`. `xs` is `[b, h, t, d]`.
-pub fn rope(xs: Tensor<4>, cos: &[f32], sin: &[f32]) -> Tensor<4> {
+pub fn rope(
+    xs: Tensor<4>,
+    cos: &[f32],
+    sin: &[f32],
+    tables: Option<&(Tensor<4>, Tensor<4>)>,
+) -> Tensor<4> {
     let [b, h, t, d] = xs.dims();
     let half = d / 2;
     #[cfg(feature = "flex")]
@@ -299,15 +342,27 @@ pub fn rope(xs: Tensor<4>, cos: &[f32], sin: &[f32]) -> Tensor<4> {
         }
         return flex::wrap(v, [b, h, t, d]);
     }
-    let device = xs.device();
-    let cos = Tensor::<4>::from_data(TensorData::new(cos.to_vec(), [1, 1, t, half]), &device);
-    let sin = Tensor::<4>::from_data(TensorData::new(sin.to_vec(), [1, 1, t, half]), &device);
-    let pairs: Tensor<5> = xs.reshape([b, h, t, half, 2]);
-    let a: Tensor<4> = pairs.clone().narrow(4, 0, 1).reshape([b, h, t, half]);
-    let bb: Tensor<4> = pairs.narrow(4, 1, 1).reshape([b, h, t, half]);
-    let x0 = a.clone() * cos.clone() - bb.clone() * sin.clone();
-    let x1 = a * sin + bb * cos;
-    Tensor::stack::<5>(vec![x0, x1], 4).reshape([b, h, t, d])
+    // (a, b) -> (a, b) cos + (-b, a) sin: the pairs swapped, with the sign in the sin table.
+    let (cos, sin) = match tables {
+        Some((c, s)) => (c.clone(), s.clone()),
+        None => rope_tables(cos, sin, t, &xs.device()),
+    };
+    let pairs: Tensor<5> = xs.clone().reshape([b, h, t, half, 2]);
+    let swapped: Tensor<4> = pairs.flip([4]).reshape([b, h, t, d]);
+    let _ = half;
+    xs * cos + swapped * sin
+}
+
+/// The RoPE tables of the generic path as `[1, 1, t, d]` tensors on `device`: each cosine
+/// twice, and the sines as `(-s, s)`.
+pub fn rope_tables(cos: &[f32], sin: &[f32], t: usize, device: &Device) -> (Tensor<4>, Tensor<4>) {
+    let d = 2 * cos.len() / t;
+    let cos2: Vec<f32> = cos.iter().flat_map(|c| [*c, *c]).collect();
+    let sin2: Vec<f32> = sin.iter().flat_map(|s| [-*s, *s]).collect();
+    (
+        Tensor::<4>::from_data(TensorData::new(cos2, [1, 1, t, d]), device),
+        Tensor::<4>::from_data(TensorData::new(sin2, [1, 1, t, d]), device),
+    )
 }
 
 /// RMSNorm with weight `alpha`.
@@ -529,7 +584,10 @@ mod tests {
             .map(|i| ((i as f32).cos(), (i as f32).sin()))
             .unzip();
         let qv: Tensor<4> = rand([1, t, 2, 8]).swap_dims(1, 2);
-        assert!(diff(both(|| rope(qv.clone(), &cos, &sin))) < 1e-5, "rope");
+        assert!(
+            diff(both(|| rope(qv.clone(), &cos, &sin, None))) < 1e-5,
+            "rope"
+        );
         // Attention: windowed, grouped, over views.
         let q4: Tensor<4> = rand([1, 3, 4, 8]).swap_dims(1, 2);
         let kbuf = rand([1, 2, 20, 8]);

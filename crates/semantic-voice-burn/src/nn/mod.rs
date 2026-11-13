@@ -30,10 +30,12 @@ pub fn q8_scheme() -> QuantScheme {
 
 impl Linear {
     pub fn new(weight: Tensor<2>, bias: Option<Tensor<1>>) -> Self {
-        Self {
-            weight: LinearWeight::Dense(weight),
-            bias,
-        }
+        let weight = if kernels::is_flex(&weight) {
+            LinearWeight::Dense(weight)
+        } else {
+            LinearWeight::Transposed(transposed(weight))
+        };
+        Self { weight, bias }
     }
 
     /// Quantizes when `quantize` and the input width is a multiple of the block size.
@@ -41,6 +43,14 @@ impl Linear {
         let [_, k] = weight.dims();
         if !quantize || !k.is_multiple_of(32) {
             return Self::new(weight, bias);
+        }
+        if !kernels::is_flex(&weight) {
+            // Blocks of 32 along the output dimension of the transposed matrix.
+            let weight = transposed(weight).quantize_dynamic(&q8_scheme());
+            return Self {
+                weight: LinearWeight::Transposed(weight),
+                bias,
+            };
         }
         Self {
             weight: LinearWeight::quantized(quantize_q8(weight)),
@@ -68,6 +78,12 @@ impl Linear {
     pub fn forward<const D: usize>(&self, xs: Tensor<D>) -> Tensor<D> {
         kernels::linear(xs, &self.weight, self.bias.as_ref())
     }
+}
+
+/// `wᵀ`, materialized.
+fn transposed(weight: Tensor<2>) -> Tensor<2> {
+    let device = weight.device();
+    Tensor::from_data(weight.transpose().into_data(), &device)
 }
 
 /// burn's `quantize_dynamic` with [`q8_scheme`], computing the same values and scales in

@@ -585,3 +585,54 @@ fn rename_flow_lm(name: &str) -> Option<String> {
         n => n.replace(".self_attn.in_proj_weight", ".self_attn.in_proj.weight"),
     })
 }
+
+impl Tts {
+    /// Seconds per step of the flow LM and of the decoder, each run alone `steps` times after
+    /// a warm-up (for the evaluation, not API).
+    #[doc(hidden)]
+    pub fn profile(&self, voice: &Voice, steps: usize) -> Result<(f64, f64)> {
+        let options = SynthesisOptions {
+            temperature: 0.0,
+            ..self.default_options()
+        };
+        let sampling = Sampling {
+            temperature: 0.0,
+            noise_clamp: None,
+            decode_steps: options.decode_steps,
+            eos_threshold: f32::INFINITY,
+        };
+        let mut rng = StdRng::seed_from_u64(0);
+        let mut generation = self.start_chunk(
+            "Profiling the flow language model step by step.",
+            voice,
+            &options,
+        )?;
+        let mut latents = Vec::new();
+        let mut previous: Option<Tensor<3>> = None;
+        let mut time_lm = 0.0;
+        for i in 0..steps + 3 {
+            let started = std::time::Instant::now();
+            let (latent, _) = self.flow_lm.step(
+                previous.clone(),
+                &mut generation.lm.state,
+                &sampling,
+                &mut rng,
+            );
+            if i >= 3 {
+                time_lm += started.elapsed().as_secs_f64();
+            }
+            latents.push(latent.clone());
+            previous = Some(latent);
+        }
+        let mut state = self.decoder.init_state();
+        let mut time_dec = 0.0;
+        for (i, latent) in latents.iter().enumerate() {
+            let started = std::time::Instant::now();
+            self.decode_latent(latent, &mut state)?;
+            if i >= 3 {
+                time_dec += started.elapsed().as_secs_f64();
+            }
+        }
+        Ok((time_lm / steps as f64, time_dec / steps as f64))
+    }
+}

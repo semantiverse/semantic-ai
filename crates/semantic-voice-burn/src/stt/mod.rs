@@ -340,3 +340,62 @@ impl Recognizer {
         Ok(())
     }
 }
+
+impl Stt {
+    /// Seconds per frame of the encoder (frame by frame, and in batches of 16), of the
+    /// quantizer, and per step of the language model (for the evaluation, not API).
+    #[doc(hidden)]
+    pub fn profile(&self, frames: usize) -> Result<[f64; 4]> {
+        let frame = self.encoder.frame_size();
+        let samples: Vec<f32> = (0..frame * (frames + 16))
+            .map(|i| (i as f32 * 0.01).sin() * 0.1)
+            .collect();
+        let time = |f: &mut dyn FnMut() -> Result<()>| -> Result<f64> {
+            let started = std::time::Instant::now();
+            f()?;
+            Ok(started.elapsed().as_secs_f64())
+        };
+        let mut state = self.encoder.init_state();
+        // Warm-up, then frame by frame.
+        self.encode_frames(&samples[..frame], &mut state)?;
+        let single = time(&mut || {
+            for f in 0..frames {
+                let pcm = kernels::from_vec(
+                    samples[f * frame..(f + 1) * frame].to_vec(),
+                    [1, 1, frame],
+                    &self.device,
+                );
+                let latents = self.encoder.encode_step(pcm, &mut state)?;
+                kernels::host(latents);
+            }
+            Ok(())
+        })? / frames as f64;
+        let batch = time(&mut || {
+            let pcm = kernels::from_vec(
+                samples[..16 * frame].to_vec(),
+                [1, 1, 16 * frame],
+                &self.device,
+            );
+            kernels::host(self.encoder.encode_step(pcm, &mut state)?);
+            Ok(())
+        })? / 16.0;
+        let pcm = kernels::from_vec(samples[..frame].to_vec(), [1, 1, frame], &self.device);
+        let latents = self.encoder.encode_step(pcm, &mut state)?;
+        let codes = self.quantizer.encode(latents.clone());
+        let quantize = time(&mut || {
+            for _ in 0..frames {
+                self.quantizer.encode(latents.clone());
+            }
+            Ok(())
+        })? / frames as f64;
+        let mut lm_state = self.lm.init_state();
+        self.lm.step(0, &codes[0], &mut lm_state);
+        let lm = time(&mut || {
+            for _ in 0..frames {
+                self.lm.step(3, &codes[0], &mut lm_state);
+            }
+            Ok(())
+        })? / frames as f64;
+        Ok([single, batch, quantize, lm])
+    }
+}

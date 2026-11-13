@@ -124,6 +124,7 @@ impl StreamingConv1d {
             )?;
             Some(w.clone().unsqueeze::<3>().matmul(cols))
         });
+        let biased = fast.is_none();
         let ys = match fast {
             Some(ys) => ys,
             None => {
@@ -134,7 +135,7 @@ impl StreamingConv1d {
                 conv1d(
                     full,
                     self.weight.clone(),
-                    None,
+                    self.bias.clone(),
                     ConvOptions::new([self.stride], [0], [self.dilation], self.groups),
                 )
             }
@@ -147,8 +148,8 @@ impl StreamingConv1d {
             });
         }
         Ok(match &self.bias {
-            Some(bias) => ys + bias.clone().reshape([1, bias.dims()[0], 1]),
-            None => ys,
+            Some(bias) if !biased => ys + bias.clone().reshape([1, bias.dims()[0], 1]),
+            _ => ys,
         })
     }
 }
@@ -157,6 +158,9 @@ impl StreamingConv1d {
 pub struct StreamingConvTranspose1d {
     /// `[out * kernel, in / groups]`: the products of the inputs with each tap.
     tap_weight: Tensor<2>,
+    /// `[in, out / groups, kernel]`, for burn's transposed convolution off flex.
+    weight: Tensor<3>,
+    groups: usize,
     bias: Option<Tensor<1>>,
     bias_host: Vec<f32>,
     out_channels: usize,
@@ -190,9 +194,12 @@ impl StreamingConvTranspose1d {
             return Err(Error::config("unsupported transposed convolution"));
         }
         let tap_weight = if depthwise {
-            weight.reshape([out * kernel, 1])
+            weight.clone().reshape([out * kernel, 1])
         } else {
-            weight.permute([1, 2, 0]).reshape([out * kernel, inp])
+            weight
+                .clone()
+                .permute([1, 2, 0])
+                .reshape([out * kernel, inp])
         };
         // Materialize the permuted layout once.
         let tap_weight = Tensor::from_data(tap_weight.into_data(), w.device());
@@ -207,6 +214,8 @@ impl StreamingConvTranspose1d {
         };
         Ok(Self {
             tap_weight,
+            weight,
+            groups,
             bias,
             bias_host,
             out_channels: out,
@@ -217,6 +226,9 @@ impl StreamingConvTranspose1d {
     }
 
     pub fn forward(&self, xs: Tensor<3>, state: &mut ConvTranspose1dState) -> Tensor<3> {
+        if !kernels::is_flex(&xs) {
+            return self.forward_generic(xs, state);
+        }
         let [b, c, t] = xs.dims();
         let (kernel, out) = (self.kernel, self.out_channels);
         let products: Tensor<3> = if self.depthwise {
@@ -241,6 +253,38 @@ impl StreamingConvTranspose1d {
             state.partial = Some(full.clone().narrow(2, len, overlap));
         }
         full.narrow(2, 0, len)
+    }
+
+    /// burn's transposed convolution, then the tail of the previous chunk added to the first
+    /// outputs and the new tail kept: a few kernels on a GPU.
+    fn forward_generic(&self, xs: Tensor<3>, state: &mut ConvTranspose1dState) -> Tensor<3> {
+        use burn::tensor::module::conv_transpose1d;
+        use burn::tensor::ops::ConvTransposeOptions;
+        let [b, _, t] = xs.dims();
+        let (out, s) = (self.out_channels, self.stride);
+        let overlap = self.kernel - s;
+        let device = xs.device();
+        // `[b, out, t * s + overlap]`
+        let full = conv_transpose1d(
+            xs,
+            self.weight.clone(),
+            None,
+            ConvTransposeOptions::new([s], [0], [0], [1], self.groups),
+        );
+        let full = match state.partial.take() {
+            Some(partial) => {
+                full + Tensor::cat(vec![partial, Tensor::zeros([b, out, t * s], &device)], 2)
+            }
+            None => full,
+        };
+        if overlap > 0 {
+            state.partial = Some(full.clone().narrow(2, t * s, overlap));
+        }
+        let out_t = full.narrow(2, 0, t * s);
+        match &self.bias {
+            Some(bias) => out_t + bias.clone().reshape([1, out, 1]),
+            None => out_t,
+        }
     }
 
     /// The overlap-add with tensor operations: the kernel spans `kernel / stride` blocks of
@@ -358,14 +402,18 @@ mod tests {
         for (inp, out, k, s, depthwise) in
             [(3, 4, 6, 3, false), (3, 3, 8, 4, true), (2, 5, 4, 4, false)]
         {
+            let weight = rand([inp, if depthwise { 1 } else { out }, k]);
             let tap_weight = if depthwise {
-                rand([out * k, 1])
+                weight.clone().reshape([out * k, 1])
             } else {
-                rand([out * k, inp])
+                let w = weight.clone().permute([1, 2, 0]).reshape([out * k, inp]);
+                Tensor::from_data(w.into_data(), &Device::flex())
             };
             let bias = rand([out]);
             let conv = StreamingConvTranspose1d {
                 tap_weight,
+                weight,
+                groups: if depthwise { inp } else { 1 },
                 bias_host: kernels::host(bias.clone()),
                 bias: Some(bias),
                 out_channels: out,

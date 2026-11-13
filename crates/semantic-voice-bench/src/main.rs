@@ -23,10 +23,12 @@ use clap::Parser;
 
 #[derive(Parser, Debug, Clone)]
 struct Args {
-    /// Comma-separated tasks: tts, tts-q8, stt-1b, stt-1b-f32, stt-2.6b.
+    /// Comma-separated tasks: tts, tts-q8, stt-1b, stt-1b-f32, stt-2.6b; the STT ones with
+    /// `-stream` push the audio frame by frame (80 ms) instead of all at once.
     #[arg(long, default_value = "tts,tts-q8,stt-1b")]
     tasks: String,
-    /// Comma-separated implementations: candle, burn.
+    /// Comma-separated implementations: candle, burn (flex CPU), burn-gpu (Vulkan, with the
+    /// `vulkan` feature).
     #[arg(long, default_value = "candle,burn")]
     impls: String,
     /// Comma-separated thread counts.
@@ -88,13 +90,31 @@ fn measure<T>(f: impl FnOnce() -> Result<T>) -> Result<(T, f64, f64)> {
 /// One configuration: a loader returning a runner, which returns seconds of audio per run.
 type Runner = Box<dyn FnMut() -> Result<f64>>;
 
+/// The burn device of an implementation name: `burn` (flex CPU) or `burn-gpu` (Vulkan).
+fn burn_device(imp: &str) -> Result<semantic_voice_burn::Device> {
+    match imp {
+        "burn" => Ok(semantic_voice_burn::default_device()),
+        #[cfg(feature = "vulkan")]
+        "burn-gpu" => {
+            let (device, info) = semantic_voice_burn::gpu::vulkan_integrated()?;
+            eprintln!("GPU: {} ({} {})", info.name, info.driver, info.driver_info);
+            Ok(device)
+        }
+        _ => bail!("unknown implementation {imp} (burn-gpu needs the vulkan feature)"),
+    }
+}
+
+/// Samples of audio pushed at once in the streaming STT tasks: one 80 ms frame.
+const STREAM_CHUNK: usize = 1920;
+
 fn runner(task: &str, imp: &str, args: &Args) -> Result<Runner> {
     let model = args.tts_model.clone();
-    Ok(match (task, imp) {
-        ("tts" | "tts-q8", "candle") => {
+    if task == "tts" || task == "tts-q8" {
+        let quantize = task == "tts-q8";
+        return Ok(if imp == "candle" {
             let tts = semantic_voice_local::tts::Tts::builder()
                 .model(model)
-                .quantize(task == "tts-q8")
+                .quantize(quantize)
                 .build()?;
             let voice = tts.default_voice()?;
             let mut options = tts.default_options();
@@ -105,11 +125,11 @@ fn runner(task: &str, imp: &str, args: &Args) -> Result<Runner> {
                     .duration()
                     .as_secs_f64())
             })
-        }
-        ("tts" | "tts-q8", "burn") => {
+        } else {
             let tts = semantic_voice_burn::tts::Tts::builder()
                 .model(model)
-                .quantize(task == "tts-q8")
+                .quantize(quantize)
+                .device(burn_device(imp)?)
                 .build()?;
             let voice = tts.default_voice()?;
             let mut options = tts.default_options();
@@ -120,39 +140,98 @@ fn runner(task: &str, imp: &str, args: &Args) -> Result<Runner> {
                     .duration()
                     .as_secs_f64())
             })
-        }
-        (stt, imp) if stt.starts_with("stt") => {
-            let audio = speech(args)?;
-            let duration = audio.duration().as_secs_f64();
-            let quantize = stt != "stt-1b-f32";
-            let big = stt == "stt-2.6b";
-            if imp == "candle" {
-                use semantic_voice_local::stt::{Stt, SttModel};
-                let model = if big {
-                    SttModel::En2b6
+        });
+    }
+    let Some(stt) = task.strip_prefix("stt-") else {
+        bail!("unknown task {task}");
+    };
+    // `stt-1b`, `stt-1b-f32`, `stt-2.6b`, each optionally `-stream` (pushed frame by frame).
+    let (stt, stream) = match stt.strip_suffix("-stream") {
+        Some(s) => (s, true),
+        None => (stt, false),
+    };
+    let quantize = !stt.ends_with("-f32");
+    let big = stt.starts_with("2.6b");
+    let audio = speech(args)?;
+    let duration = audio.duration().as_secs_f64();
+    macro_rules! stt_runner {
+        ($stt:expr) => {{
+            let stt = $stt;
+            Box::new(move || {
+                if stream {
+                    let mut s = stt.stream()?;
+                    for chunk in audio.samples().chunks(STREAM_CHUNK) {
+                        s.push(chunk)?;
+                    }
+                    s.finish()?;
                 } else {
-                    SttModel::EnFr1b
-                };
-                let stt = Stt::builder().model(model).quantize(quantize).build()?;
-                Box::new(move || {
                     stt.transcribe(&audio)?;
-                    Ok(duration)
-                })
-            } else {
-                use semantic_voice_burn::stt::{Stt, SttModel};
-                let model = if big {
-                    SttModel::En2b6
-                } else {
-                    SttModel::EnFr1b
-                };
-                let stt = Stt::builder().model(model).quantize(quantize).build()?;
-                Box::new(move || {
-                    stt.transcribe(&audio)?;
-                    Ok(duration)
-                })
+                }
+                Ok(duration)
+            })
+        }};
+    }
+    Ok(if imp == "candle" {
+        use semantic_voice_local::stt::{Stt, SttModel};
+        let model = if big {
+            SttModel::En2b6
+        } else {
+            SttModel::EnFr1b
+        };
+        stt_runner!(Stt::builder().model(model).quantize(quantize).build()?)
+    } else {
+        use semantic_voice_burn::stt::{Stt, SttModel};
+        let model = if big {
+            SttModel::En2b6
+        } else {
+            SttModel::EnFr1b
+        };
+        stt_runner!(
+            Stt::builder()
+                .model(model)
+                .quantize(quantize)
+                .device(burn_device(imp)?)
+                .build()?
+        )
+    })
+}
+
+/// Average package power (W, the APU's PPT: CPU and GPU) and GPU busy percentage, sampled
+/// every 20 ms while `f` runs, from the amdgpu sysfs files (absent elsewhere: NaN).
+fn sample_power<T>(f: impl FnOnce() -> T) -> (T, f64, f64) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let dev = "/sys/class/drm/card1/device";
+    let hwmon = std::fs::read_dir(format!("{dev}/hwmon"))
+        .ok()
+        .and_then(|mut d| d.next())
+        .and_then(|e| e.ok())
+        .map(|e| e.path().join("power1_input"));
+    let busy = PathBuf::from(format!("{dev}/gpu_busy_percent"));
+    let read = |p: &std::path::Path| -> Option<f64> {
+        std::fs::read_to_string(p).ok()?.trim().parse().ok()
+    };
+    let stop = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        let sampler = scope.spawn(|| {
+            let (mut power, mut gpu, mut n) = (0.0, 0.0, 0usize);
+            while !stop.load(Ordering::Relaxed) {
+                if let (Some(p), Some(g)) = (hwmon.as_deref().and_then(read), read(&busy)) {
+                    power += p / 1e6;
+                    gpu += g;
+                    n += 1;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
             }
-        }
-        _ => bail!("unknown task {task} or implementation {imp}"),
+            if n == 0 {
+                (f64::NAN, f64::NAN)
+            } else {
+                (power / n as f64, gpu / n as f64)
+            }
+        });
+        let out = f();
+        stop.store(true, Ordering::Relaxed);
+        let (power, gpu) = sampler.join().expect("sampler");
+        (out, power, gpu)
     })
 }
 
@@ -183,8 +262,11 @@ fn child(task: &str, imp: &str, args: &Args) -> Result<()> {
     run()?; // warm-up
     let mut runs = Vec::new();
     for _ in 0..args.repeats {
-        let (audio, wall, cpu) = measure(&mut run)?;
-        runs.push(serde_json::json!({ "audio": audio, "wall": wall, "cpu": cpu }));
+        let (measured, power, gpu) = sample_power(|| measure(&mut run));
+        let (audio, wall, cpu) = measured?;
+        runs.push(serde_json::json!({
+            "audio": audio, "wall": wall, "cpu": cpu, "power": power, "gpu": gpu,
+        }));
     }
     let out = serde_json::json!({
         "load_wall": load_wall,
@@ -212,6 +294,59 @@ fn median(mut v: Vec<f64>) -> f64 {
 
 fn main() -> Result<()> {
     let args = Args::parse();
+    if args.tasks == "micro-gpu" {
+        for imp in args.impls.split(',') {
+            let device = burn_device(imp)?;
+            let (wall, cpu) = semantic_voice_burn::micro::wait_cost(&device);
+            println!(
+                "| {imp} | waiting for 100 queued 1024² matmuls: {wall:.3} s wall, {cpu:.3} s CPU |"
+            );
+            let (op, op_cpu, sync) = semantic_voice_burn::micro::op_overhead(&device, 500);
+            println!(
+                "| {imp} | element-wise op in a chain: {op:.1} µs wall, {op_cpu:.1} µs CPU; op + readback: {sync:.0} µs |"
+            );
+            for (name, wall, cpu) in
+                semantic_voice_burn::micro::one_row_products_on(&device, 8192, 2048, 30)
+            {
+                println!("| {imp} | {name} | {wall:.0} | {cpu:.0} |");
+            }
+        }
+        return Ok(());
+    }
+    if args.tasks == "profile" {
+        for imp in args.impls.split(',') {
+            let device = burn_device(imp)?;
+            let tts = semantic_voice_burn::tts::Tts::builder()
+                .model(args.tts_model.clone())
+                .device(device.clone())
+                .build()?;
+            let voice = tts.default_voice()?;
+            tts.profile(&voice, 30)?; // autotune
+            let (lm, dec) = tts.profile(&voice, 30)?;
+            println!(
+                "{imp}: tts flow LM step {:.2} ms, decoder step {:.2} ms",
+                lm * 1e3,
+                dec * 1e3
+            );
+            drop(tts);
+            for (name, model) in [("1b", semantic_voice_burn::stt::SttModel::EnFr1b)] {
+                let stt = semantic_voice_burn::stt::Stt::builder()
+                    .model(model)
+                    .device(device.clone())
+                    .build()?;
+                stt.profile(20)?; // autotune
+                let [single, batch, quantize, lm] = stt.profile(20)?;
+                println!(
+                    "{imp}: stt-{name} encoder {:.2} ms/frame alone, {:.2} ms/frame in 16s, quantizer {:.2} ms, LM step {:.2} ms",
+                    single * 1e3,
+                    batch * 1e3,
+                    quantize * 1e3,
+                    lm * 1e3
+                );
+            }
+        }
+        return Ok(());
+    }
     if args.tasks == "micro" {
         for threads in args.threads.split(',') {
             let pool = rayon_pool(threads.parse()?);
@@ -235,9 +370,9 @@ fn main() -> Result<()> {
     }
     let exe = std::env::current_exe()?;
     println!(
-        "| task | impl | threads | CPU-s / audio-s | RTF (wall) | load wall s | load CPU s | peak RSS MB | audio s |"
+        "| task | impl | threads | CPU-s / audio-s | RTF (wall) | load wall s | load CPU s | peak RSS MB | package W | J / audio-s | GPU busy % | audio s |"
     );
-    println!("|---|---|---|---|---|---|---|---|---|");
+    println!("|---|---|---|---|---|---|---|---|---|---|---|---|");
     for task in args.tasks.split(',') {
         for threads in args.threads.split(',') {
             for imp in args.impls.split(',') {
@@ -252,7 +387,19 @@ fn main() -> Result<()> {
                     }
                     std::thread::sleep(std::time::Duration::from_secs(5));
                 }
-                let mut cmd = Command::new(&exe);
+                // `SV_LAUNCHER`: a command to run the children under (e.g. another dynamic
+                // loader), whitespace-separated.
+                let launcher: Vec<String> = std::env::var("SV_LAUNCHER")
+                    .map(|l| l.split_whitespace().map(str::to_string).collect())
+                    .unwrap_or_default();
+                let mut cmd = match launcher.split_first() {
+                    Some((first, rest)) => {
+                        let mut c = Command::new(first);
+                        c.args(rest).arg(&exe);
+                        c
+                    }
+                    None => Command::new(&exe),
+                };
                 cmd.env("RAYON_NUM_THREADS", threads)
                     .args(["--child", task, "--child-impl", imp])
                     .args(["--repeats", &args.repeats.to_string()])
@@ -290,8 +437,24 @@ fn main() -> Result<()> {
                         .map(|r| r["audio"].as_f64().unwrap_or(0.0))
                         .collect(),
                 );
+                let raw = |k: &str| -> Vec<f64> {
+                    runs.iter()
+                        .map(|r| r[k].as_f64().unwrap_or(f64::NAN))
+                        .collect()
+                };
+                let power = median(raw("power"));
+                let energy = median(
+                    runs.iter()
+                        .map(|r| {
+                            r["power"].as_f64().unwrap_or(f64::NAN)
+                                * r["wall"].as_f64().unwrap_or(f64::NAN)
+                                / r["audio"].as_f64().unwrap_or(1.0)
+                        })
+                        .collect(),
+                );
+                let gpu = median(raw("gpu"));
                 println!(
-                    "| {task} | {imp} | {threads} | {:.3} | {:.3} | {:.2} | {:.2} | {:.0} | {:.1} |",
+                    "| {task} | {imp} | {threads} | {:.3} | {:.3} | {:.2} | {:.2} | {:.0} | {power:.1} | {energy:.2} | {gpu:.0} | {:.1} |",
                     median(field("cpu")),
                     median(field("wall")),
                     v["load_wall"].as_f64().unwrap_or(f64::NAN),

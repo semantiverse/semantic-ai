@@ -149,7 +149,9 @@ impl Transformer {
                 sin.push(a.sin());
             }
         }
-        let rope = Rope { cos, sin };
+        let tables =
+            (!kernels::is_flex(&xs)).then(|| kernels::rope_tables(&cos, &sin, t, &xs.device()));
+        let rope = Rope { cos, sin, tables };
         let mut xs = xs;
         for (layer, cache) in self.layers.iter().zip(state.caches.iter_mut()) {
             xs = layer.forward(
@@ -169,6 +171,8 @@ impl Transformer {
 struct Rope {
     cos: Vec<f32>,
     sin: Vec<f32>,
+    /// The same on the device, off flex.
+    tables: Option<(Tensor<4>, Tensor<4>)>,
 }
 
 #[derive(Debug, Clone)]
@@ -312,8 +316,18 @@ impl Attention {
                 .reshape([b, t, heads, hd])
                 .swap_dims(1, 2)
         };
-        let q = kernels::rope(split(0, num_heads), &rope.cos, &rope.sin);
-        let k = kernels::rope(split(num_heads, kvh), &rope.cos, &rope.sin);
+        let q = kernels::rope(
+            split(0, num_heads),
+            &rope.cos,
+            &rope.sin,
+            rope.tables.as_ref(),
+        );
+        let k = kernels::rope(
+            split(num_heads, kvh),
+            &rope.cos,
+            &rope.sin,
+            rope.tables.as_ref(),
+        );
         let v = split(num_heads + kvh, kvh);
         let (k, v, first_key) = cache.append(k, v);
         let out = kernels::attention(q, k, v, position, first_key, context);

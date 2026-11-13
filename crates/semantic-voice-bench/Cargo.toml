@@ -11,6 +11,11 @@ publish = false
 name = "semantic-voice-bench"
 path = "src/main.rs"
 
+[features]
+vulkan = ["semantic-voice-burn/vulkan"]
+fusion = ["semantic-voice-burn/fusion"]
+autotune = ["semantic-voice-burn/autotune"]
+
 [dependencies]
 anyhow = "1"
 clap = { version = "4.6", features = ["derive"] }

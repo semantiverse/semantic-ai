@@ -15,6 +15,7 @@ path = "src/main.rs"
 anyhow = "1"
 clap = { version = "4.6", features = ["derive"] }
 libc = "0.2"
+rayon = "1"
 semantic-voice-burn = { path = "../semantic-voice-burn" }
 semantic-voice-core = { path = "../semantic-voice-core" }
 semantic-voice-local = { path = "../semantic-voice-local" }

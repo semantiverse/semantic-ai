@@ -212,6 +212,17 @@ fn median(mut v: Vec<f64>) -> f64 {
 
 fn main() -> Result<()> {
     let args = Args::parse();
+    if args.tasks == "micro" {
+        for threads in args.threads.split(',') {
+            let pool = rayon_pool(threads.parse()?);
+            let rows =
+                pool.install(|| semantic_voice_burn::micro::one_row_products(8192, 2048, 50));
+            for (name, wall, cpu) in rows {
+                println!("| {threads} | {name} | {wall:.0} | {cpu:.0} |");
+            }
+        }
+        return Ok(());
+    }
     if let (Some(task), Some(imp)) = (&args.child, &args.child_impl) {
         return child(task, imp, &args);
     }
@@ -292,4 +303,11 @@ fn main() -> Result<()> {
         }
     }
     Ok(())
+}
+
+fn rayon_pool(threads: usize) -> rayon::ThreadPool {
+    rayon::ThreadPoolBuilder::new()
+        .num_threads(threads)
+        .build()
+        .expect("thread pool")
 }

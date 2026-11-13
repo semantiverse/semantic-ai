@@ -13,6 +13,10 @@ mod kernels;
 mod nn;
 mod weights;
 
+#[doc(hidden)]
+#[cfg(feature = "flex")]
+pub mod micro;
+
 pub mod stt;
 pub mod tts;
 

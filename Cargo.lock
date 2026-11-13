@@ -5903,6 +5903,7 @@ dependencies = [
  "anyhow",
  "clap",
  "libc",
+ "rayon",
  "semantic-voice-burn",
  "semantic-voice-core",
  "semantic-voice-local",

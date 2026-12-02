@@ -29,10 +29,21 @@ Measured on the M2 Pro (stock Turbo Q4_0, 1024², real ReID r32). Tools: `exampl
 - [x] Clean timing pass of the DiT on an idle Mac: 23.65 s/step at 1024² (slab MLP), attention SDPA 112 ms (f16) / 194 ms (f32) per block.
 - [ ] cfg>1 costs >2× per step (28.7–35 s/eval at cfg 5 vs 23.65); batched cond+uncond / shared unpack is a possible follow-up. (Measured while ~10 GB were wired by other processes, see below; re-measure on an idle Mac.)
 - [x] Per-step progress times are enqueue-time on Metal: the pipeline now synchronizes before each step's progress and reports a `Finishing` phase for the last step.
-- [ ] Character / reference images (deferred): Krea2 Turbo + ReID adapter, with per-character caching.
+- [ ] Character / reference images: single-character mode exists but is tabled (see "Character references" above). The real goal is **multiple distinct characters** per image ("img1: A … img2: B …"); candidates and cost estimates in MULTI_CHARACTER_RESEARCH.md (FLUX.2 klein 4B, Qwen-Image Turbo, regional ReID on Krea 2).
 - [ ] LoRA merge at load for Krea 2 (`TODO(lora)` in `Krea2Loader`): wrap the DiT source in `lora::LoraSource` (done for Anima) and requantize merged Q4_0 weights.
 - [ ] Anima: see the open issues in ANIMA.md.
 - [ ] ANE offload: no-go for now (see ANE_SPIKE.md). Core ML with weights passed as input only reaches ~1–1.65 TFLOP/s on M2 Pro. Revisit if Apple ships an ObjC/C API for Core AI, or if int8/zero-copy weight inputs reach ≥3 TFLOP/s.
+
+## Validation and deployment
+- [ ] Redeploy the server on the test Mac: it still runs a build from before the YAML catalog. Rebuild from main (with the local `private.yaml` in place if wanted) and restart with logs to /dev/null and `--gpu-lock`.
+- [ ] Run `scripts/mac/reference_validate.sh` (ComfyUI ReID oracle parity, stage table, A/B sheet) once reference work resumes.
+- [ ] Measure Anima Turbo at 512² + 2× upscale (speed and quality vs native 1024²).
+- [ ] Re-measure the int8 community Turbo finetune at native 1024² and 768² + 2× now that the sleep fix is in (earlier numbers include sleep stalls).
+- [ ] Krea 2 step-caching quality A/B (`scripts/mac/cache_ab.sh`) and Anima ComfyUI baselines (timing + parity on the same Mac).
+
+## Speed
+- [ ] Port the Q4_0 unpack + f16 GEMM to Metal 4 tensor ops for GPUs with neural accelerators (M5 and later); projected ~3× per step.
+- [ ] Fuse the CFG pair (batched cond + uncond sharing one weight unpack) to make cfg > 1 cheaper than 2×.
 
 ## Workflow graphs (WORKFLOW_GRAPH_PLAN.md §13; each a fusion rule + ops + tests)
 - [ ] Hires-fix: `KSampler(denoise<1)` after `LatentUpscale`, different seeds/samplers per pass — `SampleSpec` as a pass list (`SamplingPlan` from passes; today's multires is its 2-pass case).

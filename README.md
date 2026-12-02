@@ -76,6 +76,13 @@ default reproduces a ComfyUI workflow: 1024², 10 steps of ER-SDE on the `normal
 cfg 1. The sampler math matches ComfyUI (tested against it); seeds do not, so the same seed
 gives a different image than ComfyUI.
 
+Further docs:
+- [DESIGN.md](crates/semantic-image-local/DESIGN.md): status, measured times, decisions.
+- [TODO.md](crates/semantic-image-local/TODO.md): open work.
+- [scripts/mac/README.md](scripts/mac/README.md): how to test on the Mac.
+- Research and plans: [SPEEDUP_RESEARCH](crates/semantic-image-local/SPEEDUP_RESEARCH.md), [ANE_SPIKE](crates/semantic-image-local/ANE_SPIKE.md), [ANIMA](crates/semantic-image-local/ANIMA.md), [REFERENCE_PLAN](crates/semantic-image-local/REFERENCE_PLAN.md), [MULTI_CHARACTER_RESEARCH](crates/semantic-image-local/MULTI_CHARACTER_RESEARCH.md), [WORKFLOW_GRAPH_PLAN](crates/semantic-image-local/WORKFLOW_GRAPH_PLAN.md).
+- The model catalog format: [catalog/README.md](crates/semantic-image-cli/catalog/README.md).
+
 ```sh
 cargo build --release -p semantic-image-cli --features metal
 alias si=target/release/semantic-image

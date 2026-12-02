@@ -63,6 +63,25 @@ This is a durable summary of the plan. The original PLAN.md and PLAN_REVIEW.md l
   - macOS returns freed Metal memory to the system about 5 s after release.
   - The Mac idles to sleep during long runs. `caffeinate -i` is not enough: once asleep, the Mac cycles DarkWake / Maintenance Sleep (~10 s awake, 6–11 s asleep), freezing the process (and `Instant`, so in-process timers miss it). A 512² run took 94–116 s of wall time for 72–77 s of pipeline time, and one 1024² run 991 s for 251 s. `generate` and `serve` now hold `caffeinate -u` (full wake) and `caffeinate -s -i -w <pid>` themselves (`keep_awake` in main.rs); measured 58.7 s wall for 58.4 s of pipeline time.
 
+## End-to-end times on the M2 Pro (16-core GPU, 16 GB), prompt to PNG
+
+| workflow | time | notes |
+|---|---|---|
+| Anima Turbo, 8 steps, 1024² | ~36 s | fastest overall |
+| Illustrij + Turbo LoRA, 1024² | ~35–40 s | |
+| Krea 2 int8 community Turbo finetune, 8 Euler steps at 512² + Real-ESRGAN x2plus → 1024² | ~59 s | fastest realistic option; upscale 2.6 s; peak 7.7 GB |
+| same, 768² + 2× → 1536² | ~163 s* | |
+| same, native 1024² | ~251 s* | peak 8.6 GB |
+| Illustrij A1 / TINKER | ~90 s / ~165 s | |
+| Stable Yogi quality (10 ER-SDE steps, 1024²) | ~248 s | ComfyUI on the same Mac: 340–366 s |
+
+\* Measured before the sleep fix (see "Mac practicalities"); likely somewhat faster now.
+
+- Krea 2 DiT step at 1024²: 23.65 s on an idle Mac (~5.25 TFLOP/s f16 measured peak). cfg > 1 runs two evaluations per step (cond + uncond), so cfg 1.1 costs ~2× (47 s/step); that is inherent to classifier-free guidance, not a bug.
+- Upscalers (f16): x2plus 2.6 s (512²→1024²) / 14.1 s (1024²→2048²); general-x4v3 0.6 s / 2.4 s (softer); x4plus 15 s / 60 s.
+- Not measured: Anima Turbo at 512² + upscale (likely ~10–15 s; quality unchecked).
+- Hardware outlook (projection, not measured): Macs whose GPUs have neural accelerators (M5 generation and later) could reach roughly 7–9 s per Krea 2 step at 1024² if the GEMM kernels are ported to Metal 4 tensor ops. The ANE is a no-go (ANE_SPIKE.md).
+
 ## Decisions
 - Default on Metal (`dit::ops::Tuning`): f16 GEMM, f32 activations, MLP chunks of 512 tokens, f16 attention except in blocks 0 and 26 (f32). Residual updates run in place. The DiT's step scratch is ~1.2 GB above its 6.85 GB of weights (peak ~8.3–8.5 GB process footprint); block 0's f32 attention sets the high-water mark.
 - The DiT MLP is tiled by weight slabs: each paired gate/up and each down Q4_0 slab is unpacked once per pass of up to 2304 tokens (two passes at 1024²) instead of once per 512-token chunk (nine), with a `[tokens, hidden]` f16 SwiGLU intermediate (`Tuning::mlp_slabs`). Not yet timed on the Mac (`scripts/mac/validate_dit_speed.sh`).
@@ -81,11 +100,11 @@ This is a durable summary of the plan. The original PLAN.md and PLAN_REVIEW.md l
 - Reference images (`REFERENCE_PLAN.md`, `src/reference.rs`): a model set has a `ReferenceRecipe` when `ModelPaths::reference` names the adapter and vision projector (catalog `reference` modes). Stages: VAE encode of uncached views (skipped when the ordered set's K/V is cached) → vision tower (uncached views) → text encoder with image spans → denoiser load, K/V prefill on a miss, steps → decode; each model released after its stage. `RefCache`: memory-only LRU by bytes + idle TTL, keys from SHA-256 of the prepared view, the recipe and `ModelIds` (SHA-256 of the weight files, memoised per path/size/mtime; the VAE options and vision dtype actually used; adapter strength); shared by the server's pipelines. A `ReferenceImage` is prepared when created (decode with alpha dropped, optional crop, recipe resize), so requests only carry ~3.5 MB views. Requests: cfg 1, no init image, no multires, ≤ max views; the server checks combinations before queueing (400 with the field) and decodes references with C's recipe limits (EXIF, alpha on white, min side, aspect).
 - Safetensors diffusion checkpoints (bf16/f16/f32, Comfy fp8_scaled, Comfy int8_tensorwise with ConvRot, Comfy nvfp4) are converted once to a GGUF in the native layout (block linears Q4_0 by default, `--dit-quant q5_k|q8_0`; everything else f32), streamed in row chunks, and cached in `~/Library/Caches/semantic-image/converted` (macOS) / `$XDG_CACHE_HOME/semantic-image/converted` / `$SEMANTIC_IMAGE_CACHE`, keyed by path + size + mtime + type (`convert.rs`; `--no-convert-cache` converts to a temp file per start). ConvRot verified against `comfy_kitchen` (`dequantize_int8_convrot_weight`): `W = (Q * s_row) H` per group (256; 64 for `first`), H the normalized *regular* Hadamard (`H4^{⊗k}`, `H4 = [[1,1,1,-1],[1,1,-1,1],[1,-1,1,1],[-1,1,1,1]]`), not Sylvester. NVFP4 verified against `comfy_kitchen` (`TensorCoreNVFP4Layout`, eager `dequantize_nvfp4`, `from_blocked`): weight U8 `[N, K/2]`, high nibble first, e2m1 codes; `weight_scale` F8_E4M3 per 16 inputs in cuBLAS's swizzled block-scale layout (`[roundup(N,128), roundup(K/16,4)]`, 128x4 tiles stored `[32, 16]`); `weight_scale_2` the f32 per-tensor scale; `W = e2m1 * fp8(bs) * s2` (f32 here, the model dtype in ComfyUI). `pre_quant_scale` (AWQ-style) and padded shapes are refused. Test: `tests/convert.rs::nvfp4_dequant_matches_comfy_kitchen` (torch-literal `to_blocked`, exact match). NVFP4 → Q4_0 quantizes twice to 4 bits, so the int8 release of a model is the better source when both exist.
 - The same seed gives a different image than ComfyUI, because the RNGs differ.
-- Deferred:
-  - Character/reference images. Krea-only when resumed: Krea2 Turbo + ReID adapter, with per-character caching. Reference inputs return "unsupported" until then; the reference-latent plumbing stays behind `PipelineOptions::experimental_ref_latents`, with no CLI or API surface.
-  - LoRA merge (hook: `TODO(lora)` in `Krea2Loader::new`; no public surface).
-  - Step caching.
-  - Further model families (Anima added 2026-12-01).
+- Status of earlier deferrals (2026-12-02):
+  - Character/reference images: implemented for one character (Krea 2 Turbo + ReID r32, unmerged LoRA side path, cached reference K/V; `reference` modes), then tabled. Open work in TODO.md "Character references"; multi-character options in MULTI_CHARACTER_RESEARCH.md.
+  - LoRA: merged at load for Anima; Krea 2 has only the unmerged side path (used by ReID). A general merged Krea 2 LoRA path is still `TODO(lora)` in `Krea2Loader::new`.
+  - Step caching: implemented (opt-in), quality A/B on Krea 2 never finished.
+  - Model families: Krea 2 and Anima. New checkpoints of these families mostly need only a catalog entry (`catalog/`).
 - Open: which model the fast preset should use. Options are a Krea2 Turbo GGUF, an int8 community Turbo finetune, or a turbo LoRA merged into Yogi.
 
 ## Verification

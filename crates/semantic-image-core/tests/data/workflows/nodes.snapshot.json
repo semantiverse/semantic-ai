@@ -1,0 +1,1242 @@
+{
+  "nodes": [
+    {
+      "category": "loader",
+      "class": "CLIPLoader",
+      "doc": "The text encoder. Its family is detected from the file and must match the diffusion model; `type` is not interpreted.",
+      "inputs": [
+        {
+          "name": "clip_name",
+          "required": true,
+          "type": "STRING"
+        },
+        {
+          "default": "krea2",
+          "name": "type",
+          "required": true,
+          "type": "STRING"
+        },
+        {
+          "name": "device",
+          "required": false,
+          "type": "STRING"
+        }
+      ],
+      "native": false,
+      "output_node": false,
+      "outputs": [
+        "CLIP"
+      ]
+    },
+    {
+      "category": "loader",
+      "class": "CLIPLoaderGGUF",
+      "doc": "A GGUF text encoder (ComfyUI-GGUF); as CLIPLoader.",
+      "inputs": [
+        {
+          "name": "clip_name",
+          "required": true,
+          "type": "STRING"
+        },
+        {
+          "default": "krea2",
+          "name": "type",
+          "required": true,
+          "type": "STRING"
+        }
+      ],
+      "native": false,
+      "output_node": false,
+      "outputs": [
+        "CLIP"
+      ]
+    },
+    {
+      "category": "conditioning",
+      "class": "CLIPTextEncode",
+      "doc": "A prompt. A sampler's positive and negative prompts are encoded with one text encoder load.",
+      "inputs": [
+        {
+          "name": "clip",
+          "required": true,
+          "type": "CLIP"
+        },
+        {
+          "name": "text",
+          "required": true,
+          "type": "STRING"
+        }
+      ],
+      "native": false,
+      "output_node": false,
+      "outputs": [
+        "CONDITIONING"
+      ]
+    },
+    {
+      "category": "conditioning",
+      "class": "ConditioningZeroOut",
+      "doc": "Only as the unused negative of a sampler at cfg 1.",
+      "inputs": [
+        {
+          "name": "conditioning",
+          "required": true,
+          "type": "CONDITIONING"
+        }
+      ],
+      "native": false,
+      "output_node": false,
+      "outputs": [
+        "CONDITIONING"
+      ]
+    },
+    {
+      "category": "latent",
+      "class": "EmptyLatentImage",
+      "doc": "As EmptySD3LatentImage.",
+      "inputs": [
+        {
+          "default": 1024,
+          "name": "width",
+          "required": true,
+          "type": "INT"
+        },
+        {
+          "default": 1024,
+          "name": "height",
+          "required": true,
+          "type": "INT"
+        },
+        {
+          "default": 1,
+          "name": "batch_size",
+          "required": true,
+          "type": "INT"
+        }
+      ],
+      "native": false,
+      "output_node": false,
+      "outputs": [
+        "LATENT"
+      ]
+    },
+    {
+      "category": "latent",
+      "class": "EmptySD3LatentImage",
+      "doc": "txt2img: `batch_size` images with seeds seed, seed+1, …; sizes are multiples of 16.",
+      "inputs": [
+        {
+          "default": 1024,
+          "name": "width",
+          "required": true,
+          "type": "INT"
+        },
+        {
+          "default": 1024,
+          "name": "height",
+          "required": true,
+          "type": "INT"
+        },
+        {
+          "default": 1,
+          "name": "batch_size",
+          "required": true,
+          "type": "INT"
+        }
+      ],
+      "native": false,
+      "output_node": false,
+      "outputs": [
+        "LATENT"
+      ]
+    },
+    {
+      "category": "conditioning",
+      "class": "FluxKontextMultiReferenceLatentMethod",
+      "doc": "Wraps TextEncodeKrea2OstrisEdit or ReferenceLatent; selects how reference latents enter the denoiser.",
+      "inputs": [
+        {
+          "name": "conditioning",
+          "required": true,
+          "type": "CONDITIONING"
+        },
+        {
+          "default": "index_timestep_zero",
+          "name": "reference_latents_method",
+          "required": true,
+          "type": "COMBO",
+          "values": [
+            "index_timestep_zero",
+            "index"
+          ]
+        }
+      ],
+      "native": false,
+      "output_node": false,
+      "outputs": [
+        "CONDITIONING"
+      ]
+    },
+    {
+      "category": "image",
+      "class": "ImageScale",
+      "doc": "CPU resize, on inputs and outputs (our resize: pixels may differ slightly from ComfyUI's). After an upscale model, folded into its factor.",
+      "inputs": [
+        {
+          "name": "image",
+          "required": true,
+          "type": "IMAGE"
+        },
+        {
+          "default": "lanczos",
+          "name": "upscale_method",
+          "required": true,
+          "type": "COMBO",
+          "values": [
+            "nearest-exact",
+            "bilinear",
+            "area",
+            "bicubic",
+            "lanczos"
+          ]
+        },
+        {
+          "default": 512,
+          "name": "width",
+          "required": true,
+          "type": "INT"
+        },
+        {
+          "default": 512,
+          "name": "height",
+          "required": true,
+          "type": "INT"
+        },
+        {
+          "default": "disabled",
+          "name": "crop",
+          "required": true,
+          "type": "COMBO",
+          "values": [
+            "disabled",
+            "center"
+          ]
+        }
+      ],
+      "native": false,
+      "output_node": false,
+      "outputs": [
+        "IMAGE"
+      ]
+    },
+    {
+      "category": "image",
+      "class": "ImageScaleBy",
+      "doc": "CPU resize by a factor. After an upscale model, folded into its factor.",
+      "inputs": [
+        {
+          "name": "image",
+          "required": true,
+          "type": "IMAGE"
+        },
+        {
+          "default": "lanczos",
+          "name": "upscale_method",
+          "required": true,
+          "type": "COMBO",
+          "values": [
+            "nearest-exact",
+            "bilinear",
+            "area",
+            "bicubic",
+            "lanczos"
+          ]
+        },
+        {
+          "default": 1.0,
+          "name": "scale_by",
+          "required": true,
+          "type": "FLOAT"
+        }
+      ],
+      "native": false,
+      "output_node": false,
+      "outputs": [
+        "IMAGE"
+      ]
+    },
+    {
+      "category": "image",
+      "class": "ImageScaleToTotalPixels",
+      "doc": "CPU resize to a pixel count.",
+      "inputs": [
+        {
+          "name": "image",
+          "required": true,
+          "type": "IMAGE"
+        },
+        {
+          "default": "lanczos",
+          "name": "upscale_method",
+          "required": true,
+          "type": "COMBO",
+          "values": [
+            "nearest-exact",
+            "bilinear",
+            "area",
+            "bicubic",
+            "lanczos"
+          ]
+        },
+        {
+          "default": 1.0,
+          "name": "megapixels",
+          "required": true,
+          "type": "FLOAT"
+        },
+        {
+          "default": 1,
+          "name": "resolution_steps",
+          "required": true,
+          "type": "INT"
+        }
+      ],
+      "native": false,
+      "output_node": false,
+      "outputs": [
+        "IMAGE"
+      ]
+    },
+    {
+      "category": "image",
+      "class": "ImageUpscaleWithModel",
+      "doc": "GAN super-resolution after the final decode.",
+      "inputs": [
+        {
+          "name": "upscale_model",
+          "required": true,
+          "type": "UPSCALE_MODEL"
+        },
+        {
+          "name": "image",
+          "required": true,
+          "type": "IMAGE"
+        }
+      ],
+      "native": false,
+      "output_node": false,
+      "outputs": [
+        "IMAGE"
+      ]
+    },
+    {
+      "category": "sampling",
+      "class": "KSampler",
+      "doc": "txt2img from an empty latent, or img2img (denoise in (0, 1]) from VAEEncode.",
+      "inputs": [
+        {
+          "name": "model",
+          "required": true,
+          "type": "MODEL"
+        },
+        {
+          "default": 0,
+          "name": "seed",
+          "required": true,
+          "type": "INT"
+        },
+        {
+          "default": 20,
+          "name": "steps",
+          "required": true,
+          "type": "INT"
+        },
+        {
+          "default": 8.0,
+          "name": "cfg",
+          "required": true,
+          "type": "FLOAT"
+        },
+        {
+          "name": "sampler_name",
+          "required": true,
+          "type": "COMBO",
+          "values": [
+            "er_sde",
+            "euler"
+          ]
+        },
+        {
+          "name": "scheduler",
+          "required": true,
+          "type": "COMBO",
+          "values": [
+            "normal",
+            "simple",
+            "beta"
+          ]
+        },
+        {
+          "name": "positive",
+          "required": true,
+          "type": "CONDITIONING"
+        },
+        {
+          "name": "negative",
+          "required": true,
+          "type": "CONDITIONING"
+        },
+        {
+          "name": "latent_image",
+          "required": true,
+          "type": "LATENT"
+        },
+        {
+          "default": 1.0,
+          "name": "denoise",
+          "required": true,
+          "type": "FLOAT"
+        }
+      ],
+      "native": false,
+      "output_node": false,
+      "outputs": [
+        "LATENT"
+      ]
+    },
+    {
+      "category": "sampling",
+      "class": "KSamplerAdvanced",
+      "doc": "The full schedule, or a multi-resolution pair: A(end k) → LatentUpscale → B(start k).",
+      "inputs": [
+        {
+          "name": "model",
+          "required": true,
+          "type": "MODEL"
+        },
+        {
+          "default": "enable",
+          "name": "add_noise",
+          "required": true,
+          "type": "COMBO",
+          "values": [
+            "enable",
+            "disable"
+          ]
+        },
+        {
+          "default": 0,
+          "name": "noise_seed",
+          "required": true,
+          "type": "INT"
+        },
+        {
+          "default": 20,
+          "name": "steps",
+          "required": true,
+          "type": "INT"
+        },
+        {
+          "default": 8.0,
+          "name": "cfg",
+          "required": true,
+          "type": "FLOAT"
+        },
+        {
+          "name": "sampler_name",
+          "required": true,
+          "type": "COMBO",
+          "values": [
+            "er_sde",
+            "euler"
+          ]
+        },
+        {
+          "name": "scheduler",
+          "required": true,
+          "type": "COMBO",
+          "values": [
+            "normal",
+            "simple",
+            "beta"
+          ]
+        },
+        {
+          "name": "positive",
+          "required": true,
+          "type": "CONDITIONING"
+        },
+        {
+          "name": "negative",
+          "required": true,
+          "type": "CONDITIONING"
+        },
+        {
+          "name": "latent_image",
+          "required": true,
+          "type": "LATENT"
+        },
+        {
+          "default": 0,
+          "name": "start_at_step",
+          "required": true,
+          "type": "INT"
+        },
+        {
+          "default": 10000,
+          "name": "end_at_step",
+          "required": true,
+          "type": "INT"
+        },
+        {
+          "default": "disable",
+          "name": "return_with_leftover_noise",
+          "required": true,
+          "type": "COMBO",
+          "values": [
+            "disable",
+            "enable"
+          ]
+        }
+      ],
+      "native": false,
+      "output_node": false,
+      "outputs": [
+        "LATENT"
+      ]
+    },
+    {
+      "category": "model",
+      "class": "Krea2OstrisEditModelPatch",
+      "doc": "ReID oracle chain only (the reference K/V is always isolated and cached).",
+      "inputs": [
+        {
+          "name": "model",
+          "required": true,
+          "type": "MODEL"
+        },
+        {
+          "name": "kv_cache",
+          "required": false,
+          "type": "BOOLEAN"
+        }
+      ],
+      "native": false,
+      "output_node": false,
+      "outputs": [
+        "MODEL"
+      ]
+    },
+    {
+      "category": "latent",
+      "class": "LatentUpscale",
+      "doc": "Only between the two samplers of a multi-resolution pair.",
+      "inputs": [
+        {
+          "name": "samples",
+          "required": true,
+          "type": "LATENT"
+        },
+        {
+          "default": "bicubic",
+          "name": "upscale_method",
+          "required": true,
+          "type": "COMBO",
+          "values": [
+            "bicubic",
+            "bilinear"
+          ]
+        },
+        {
+          "default": 1024,
+          "name": "width",
+          "required": true,
+          "type": "INT"
+        },
+        {
+          "default": 1024,
+          "name": "height",
+          "required": true,
+          "type": "INT"
+        },
+        {
+          "default": "disabled",
+          "name": "crop",
+          "required": true,
+          "type": "COMBO",
+          "values": [
+            "disabled"
+          ]
+        }
+      ],
+      "native": false,
+      "output_node": false,
+      "outputs": [
+        "LATENT"
+      ]
+    },
+    {
+      "category": "latent",
+      "class": "LatentUpscaleBy",
+      "doc": "As LatentUpscale; the size is rounded to multiples of 16.",
+      "inputs": [
+        {
+          "name": "samples",
+          "required": true,
+          "type": "LATENT"
+        },
+        {
+          "default": "bicubic",
+          "name": "upscale_method",
+          "required": true,
+          "type": "COMBO",
+          "values": [
+            "bicubic",
+            "bilinear"
+          ]
+        },
+        {
+          "default": 1.5,
+          "name": "scale_by",
+          "required": true,
+          "type": "FLOAT"
+        }
+      ],
+      "native": false,
+      "output_node": false,
+      "outputs": [
+        "LATENT"
+      ]
+    },
+    {
+      "category": "image",
+      "class": "LoadImage",
+      "doc": "An image attached to the request (or from --input-dir), by name; never a server path. The mask is not supported.",
+      "inputs": [
+        {
+          "name": "image",
+          "required": true,
+          "type": "STRING"
+        },
+        {
+          "name": "upload",
+          "required": false,
+          "type": "STRING"
+        }
+      ],
+      "native": false,
+      "output_node": false,
+      "outputs": [
+        "IMAGE",
+        "MASK"
+      ]
+    },
+    {
+      "category": "model",
+      "class": "LoraLoader",
+      "doc": "As LoraLoaderModelOnly; strength_clip must be 0.",
+      "inputs": [
+        {
+          "name": "model",
+          "required": true,
+          "type": "MODEL"
+        },
+        {
+          "name": "clip",
+          "required": true,
+          "type": "CLIP"
+        },
+        {
+          "name": "lora_name",
+          "required": true,
+          "type": "STRING"
+        },
+        {
+          "default": 1.0,
+          "name": "strength_model",
+          "required": true,
+          "type": "FLOAT"
+        },
+        {
+          "default": 1.0,
+          "name": "strength_clip",
+          "required": true,
+          "type": "FLOAT"
+        }
+      ],
+      "native": false,
+      "output_node": false,
+      "outputs": [
+        "MODEL",
+        "CLIP"
+      ]
+    },
+    {
+      "category": "model",
+      "class": "LoraLoaderModelOnly",
+      "doc": "Merged into the diffusion model at load, in chain order; strength 0 is dropped. The ReID adapter becomes the unmerged reference adapter.",
+      "inputs": [
+        {
+          "name": "model",
+          "required": true,
+          "type": "MODEL"
+        },
+        {
+          "name": "lora_name",
+          "required": true,
+          "type": "STRING"
+        },
+        {
+          "default": 1.0,
+          "name": "strength_model",
+          "required": true,
+          "type": "FLOAT"
+        }
+      ],
+      "native": false,
+      "output_node": false,
+      "outputs": [
+        "MODEL"
+      ]
+    },
+    {
+      "category": "model",
+      "class": "ModelSamplingAuraFlow",
+      "doc": "The time shift of linear-shift families (Anima).",
+      "inputs": [
+        {
+          "name": "model",
+          "required": true,
+          "type": "MODEL"
+        },
+        {
+          "default": 1.73,
+          "name": "shift",
+          "required": true,
+          "type": "FLOAT"
+        },
+        {
+          "name": "sampling",
+          "required": false,
+          "type": "STRING"
+        }
+      ],
+      "native": false,
+      "output_node": false,
+      "outputs": [
+        "MODEL"
+      ]
+    },
+    {
+      "category": "model",
+      "class": "ModelSamplingFlux",
+      "doc": "Krea 2: mu = (w·h/256)·m + b with m = (max−base)/3840, b = base − 256·m.",
+      "inputs": [
+        {
+          "name": "model",
+          "required": true,
+          "type": "MODEL"
+        },
+        {
+          "default": 1.15,
+          "name": "max_shift",
+          "required": true,
+          "type": "FLOAT"
+        },
+        {
+          "default": 0.5,
+          "name": "base_shift",
+          "required": true,
+          "type": "FLOAT"
+        },
+        {
+          "default": 1024,
+          "name": "width",
+          "required": true,
+          "type": "INT"
+        },
+        {
+          "default": 1024,
+          "name": "height",
+          "required": true,
+          "type": "INT"
+        }
+      ],
+      "native": false,
+      "output_node": false,
+      "outputs": [
+        "MODEL"
+      ]
+    },
+    {
+      "category": "output",
+      "class": "PreviewImage",
+      "doc": "An output; on a non-final image it is dropped with a warning.",
+      "inputs": [
+        {
+          "name": "images",
+          "required": true,
+          "type": "IMAGE"
+        }
+      ],
+      "native": false,
+      "output_node": true,
+      "outputs": []
+    },
+    {
+      "category": "conditioning",
+      "class": "ReferenceLatent",
+      "doc": "Joint reference latents (experimental_ref_latents).",
+      "inputs": [
+        {
+          "name": "conditioning",
+          "required": true,
+          "type": "CONDITIONING"
+        },
+        {
+          "name": "latent",
+          "required": false,
+          "type": "LATENT"
+        }
+      ],
+      "native": false,
+      "output_node": false,
+      "outputs": [
+        "CONDITIONING"
+      ]
+    },
+    {
+      "category": "image",
+      "class": "RepeatImageBatch",
+      "doc": "Repeats the final image (a VAE round trip of `amount` images).",
+      "inputs": [
+        {
+          "name": "image",
+          "required": true,
+          "type": "IMAGE"
+        },
+        {
+          "default": 1,
+          "name": "amount",
+          "required": true,
+          "type": "INT"
+        }
+      ],
+      "native": false,
+      "output_node": false,
+      "outputs": [
+        "IMAGE"
+      ]
+    },
+    {
+      "category": "latent",
+      "class": "RepeatLatentBatch",
+      "doc": "img2img: `amount` images from one init image, with seeds seed, seed+1, …",
+      "inputs": [
+        {
+          "name": "samples",
+          "required": true,
+          "type": "LATENT"
+        },
+        {
+          "default": 1,
+          "name": "amount",
+          "required": true,
+          "type": "INT"
+        }
+      ],
+      "native": false,
+      "output_node": false,
+      "outputs": [
+        "LATENT"
+      ]
+    },
+    {
+      "category": "image",
+      "class": "SIFitCover",
+      "doc": "Center-crop to the aspect, box-filter by an integer factor, then bicubic (init images).",
+      "inputs": [
+        {
+          "name": "image",
+          "required": true,
+          "type": "IMAGE"
+        },
+        {
+          "name": "width",
+          "required": true,
+          "type": "INT"
+        },
+        {
+          "name": "height",
+          "required": true,
+          "type": "INT"
+        }
+      ],
+      "native": true,
+      "output_node": false,
+      "outputs": [
+        "IMAGE"
+      ]
+    },
+    {
+      "category": "image",
+      "class": "SIFitReference",
+      "doc": "A joint reference latent's image: its own size scaled down to max_pixels / count, then fit-covered.",
+      "inputs": [
+        {
+          "name": "image",
+          "required": true,
+          "type": "IMAGE"
+        },
+        {
+          "default": 1048576,
+          "name": "max_pixels",
+          "required": true,
+          "type": "INT"
+        },
+        {
+          "default": 1,
+          "name": "count",
+          "required": true,
+          "type": "INT"
+        }
+      ],
+      "native": true,
+      "output_node": false,
+      "outputs": [
+        "IMAGE"
+      ]
+    },
+    {
+      "category": "reference",
+      "class": "SIReferenceAdapter",
+      "doc": "Attaches a reference recipe's adapter unmerged and names its vision tower.",
+      "inputs": [
+        {
+          "name": "model",
+          "required": true,
+          "type": "MODEL"
+        },
+        {
+          "name": "adapter_name",
+          "required": true,
+          "type": "STRING"
+        },
+        {
+          "default": 1.0,
+          "name": "strength",
+          "required": true,
+          "type": "FLOAT"
+        },
+        {
+          "name": "vision_name",
+          "required": true,
+          "type": "STRING"
+        }
+      ],
+      "native": true,
+      "output_node": false,
+      "outputs": [
+        "MODEL"
+      ]
+    },
+    {
+      "category": "reference",
+      "class": "SIReferenceEncode",
+      "doc": "A prompt grounded on the reference views, plus their isolated K/V for the sampler.",
+      "inputs": [
+        {
+          "name": "clip",
+          "required": true,
+          "type": "CLIP"
+        },
+        {
+          "name": "vae",
+          "required": true,
+          "type": "VAE"
+        },
+        {
+          "name": "refs",
+          "required": true,
+          "type": "SI_REFSET"
+        },
+        {
+          "name": "text",
+          "required": true,
+          "type": "STRING"
+        }
+      ],
+      "native": true,
+      "output_node": false,
+      "outputs": [
+        "CONDITIONING"
+      ]
+    },
+    {
+      "category": "reference",
+      "class": "SIReferenceSet",
+      "doc": "The ordered reference views of one character (crop_i: \"x,y,w,h\").",
+      "inputs": [
+        {
+          "default": "reid-r32",
+          "name": "recipe",
+          "required": true,
+          "type": "COMBO",
+          "values": [
+            "reid-r32"
+          ]
+        },
+        {
+          "name": "image_1",
+          "required": true,
+          "type": "IMAGE"
+        },
+        {
+          "name": "image_2",
+          "required": false,
+          "type": "IMAGE"
+        },
+        {
+          "name": "image_3",
+          "required": false,
+          "type": "IMAGE"
+        },
+        {
+          "name": "crop_1",
+          "required": false,
+          "type": "STRING"
+        },
+        {
+          "name": "crop_2",
+          "required": false,
+          "type": "STRING"
+        },
+        {
+          "name": "crop_3",
+          "required": false,
+          "type": "STRING"
+        }
+      ],
+      "native": true,
+      "output_node": false,
+      "outputs": [
+        "SI_REFSET"
+      ]
+    },
+    {
+      "category": "output",
+      "class": "SaveImage",
+      "doc": "An output.",
+      "inputs": [
+        {
+          "name": "images",
+          "required": true,
+          "type": "IMAGE"
+        },
+        {
+          "default": "ComfyUI",
+          "name": "filename_prefix",
+          "required": true,
+          "type": "STRING"
+        }
+      ],
+      "native": false,
+      "output_node": true,
+      "outputs": []
+    },
+    {
+      "category": "reference",
+      "class": "TextEncodeKrea2OstrisEdit",
+      "doc": "ReID oracle chain only (ComfyUI's tap convention; results differ slightly).",
+      "inputs": [
+        {
+          "name": "clip",
+          "required": true,
+          "type": "CLIP"
+        },
+        {
+          "name": "vae",
+          "required": true,
+          "type": "VAE"
+        },
+        {
+          "name": "image",
+          "required": true,
+          "type": "IMAGE"
+        },
+        {
+          "name": "prompt",
+          "required": true,
+          "type": "STRING"
+        }
+      ],
+      "native": false,
+      "output_node": false,
+      "outputs": [
+        "CONDITIONING"
+      ]
+    },
+    {
+      "category": "loader",
+      "class": "UNETLoader",
+      "doc": "The diffusion model (Krea 2 or Anima); weight_dtype is ignored.",
+      "inputs": [
+        {
+          "name": "unet_name",
+          "required": true,
+          "type": "STRING"
+        },
+        {
+          "default": "default",
+          "name": "weight_dtype",
+          "required": true,
+          "type": "STRING"
+        }
+      ],
+      "native": false,
+      "output_node": false,
+      "outputs": [
+        "MODEL"
+      ]
+    },
+    {
+      "category": "loader",
+      "class": "UnetLoaderGGUF",
+      "doc": "A GGUF diffusion model (ComfyUI-GGUF).",
+      "inputs": [
+        {
+          "name": "unet_name",
+          "required": true,
+          "type": "STRING"
+        }
+      ],
+      "native": false,
+      "output_node": false,
+      "outputs": [
+        "MODEL"
+      ]
+    },
+    {
+      "category": "loader",
+      "class": "UpscaleModelLoader",
+      "doc": "A Real-ESRGAN upscaler (RRDBNet or SRVGGNetCompact).",
+      "inputs": [
+        {
+          "name": "model_name",
+          "required": true,
+          "type": "STRING"
+        }
+      ],
+      "native": false,
+      "output_node": false,
+      "outputs": [
+        "UPSCALE_MODEL"
+      ]
+    },
+    {
+      "category": "latent",
+      "class": "VAEDecode",
+      "doc": "Decodes the final latent.",
+      "inputs": [
+        {
+          "name": "samples",
+          "required": true,
+          "type": "LATENT"
+        },
+        {
+          "name": "vae",
+          "required": true,
+          "type": "VAE"
+        }
+      ],
+      "native": false,
+      "output_node": false,
+      "outputs": [
+        "IMAGE"
+      ]
+    },
+    {
+      "category": "latent",
+      "class": "VAEDecodeTiled",
+      "doc": "As VAEDecode; the tiling is the server's (--vae-tile).",
+      "inputs": [
+        {
+          "name": "samples",
+          "required": true,
+          "type": "LATENT"
+        },
+        {
+          "name": "vae",
+          "required": true,
+          "type": "VAE"
+        },
+        {
+          "default": 512,
+          "name": "tile_size",
+          "required": true,
+          "type": "INT"
+        },
+        {
+          "default": 64,
+          "name": "overlap",
+          "required": true,
+          "type": "INT"
+        },
+        {
+          "name": "temporal_size",
+          "required": false,
+          "type": "INT"
+        },
+        {
+          "name": "temporal_overlap",
+          "required": false,
+          "type": "INT"
+        }
+      ],
+      "native": false,
+      "output_node": false,
+      "outputs": [
+        "IMAGE"
+      ]
+    },
+    {
+      "category": "latent",
+      "class": "VAEEncode",
+      "doc": "An init image (img2img), a VAE round trip, or a ReferenceLatent input.",
+      "inputs": [
+        {
+          "name": "pixels",
+          "required": true,
+          "type": "IMAGE"
+        },
+        {
+          "name": "vae",
+          "required": true,
+          "type": "VAE"
+        }
+      ],
+      "native": false,
+      "output_node": false,
+      "outputs": [
+        "LATENT"
+      ]
+    },
+    {
+      "category": "loader",
+      "class": "VAELoader",
+      "doc": "The Wan 2.1 / Qwen-Image VAE.",
+      "inputs": [
+        {
+          "name": "vae_name",
+          "required": true,
+          "type": "STRING"
+        }
+      ],
+      "native": false,
+      "output_node": false,
+      "outputs": [
+        "VAE"
+      ]
+    }
+  ]
+}

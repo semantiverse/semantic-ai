@@ -1,0 +1,14 @@
+{
+  "1": {"class_type": "UNETLoader", "inputs": {"unet_name": "base.safetensors", "weight_dtype": "default"}},
+  "2": {"class_type": "UNETLoader", "inputs": {"unet_name": "refiner.safetensors", "weight_dtype": "default"}},
+  "3": {"class_type": "CLIPLoader", "inputs": {"clip_name": "te.safetensors", "type": "krea2"}},
+  "4": {"class_type": "VAELoader", "inputs": {"vae_name": "vae.safetensors"}},
+  "6": {"class_type": "CLIPTextEncode", "inputs": {"clip": ["3", 0], "text": "x"}},
+  "7": {"class_type": "ConditioningZeroOut", "inputs": {"conditioning": ["6", 0]}},
+  "5": {"class_type": "EmptySD3LatentImage", "inputs": {"width": 1024, "height": 1024, "batch_size": 1}},
+  "10": {"class_type": "KSamplerAdvanced", "inputs": {"model": ["1", 0], "add_noise": "enable", "noise_seed": 1, "steps": 20, "cfg": 1, "sampler_name": "euler", "scheduler": "simple", "positive": ["6", 0], "negative": ["7", 0], "latent_image": ["5", 0], "start_at_step": 0, "end_at_step": 15, "return_with_leftover_noise": "enable"}},
+  "11": {"class_type": "LatentUpscale", "inputs": {"samples": ["10", 0], "upscale_method": "bicubic", "width": 1024, "height": 1024, "crop": "disabled"}},
+  "12": {"class_type": "KSamplerAdvanced", "inputs": {"model": ["2", 0], "add_noise": "disable", "noise_seed": 1, "steps": 20, "cfg": 1, "sampler_name": "euler", "scheduler": "simple", "positive": ["6", 0], "negative": ["7", 0], "latent_image": ["11", 0], "start_at_step": 15, "end_at_step": 10000, "return_with_leftover_noise": "disable"}},
+  "13": {"class_type": "VAEDecode", "inputs": {"samples": ["12", 0], "vae": ["4", 0]}},
+  "14": {"class_type": "SaveImage", "inputs": {"images": ["13", 0]}}
+}

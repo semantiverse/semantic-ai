@@ -1,1 +1,4 @@
 /target
+# Private model catalog and scripts (never committed; see crates/semantic-image-cli/catalog/README.md).
+/crates/semantic-image-cli/catalog/private.yaml
+/scripts/mac/private/

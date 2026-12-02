@@ -1,0 +1,15 @@
+{
+  "1": {"class_type": "UNETLoader", "inputs": {"unet_name": "m.safetensors", "weight_dtype": "default"}},
+  "3": {"class_type": "CLIPLoader", "inputs": {"clip_name": "te.safetensors", "type": "krea2"}},
+  "4": {"class_type": "VAELoader", "inputs": {"vae_name": "vae.safetensors"}},
+  "6": {"class_type": "CLIPTextEncode", "inputs": {"clip": ["3", 0], "text": "x"}},
+  "7": {"class_type": "ConditioningZeroOut", "inputs": {"conditioning": ["6", 0]}},
+  "5": {"class_type": "EmptySD3LatentImage", "inputs": {"width": 512, "height": 512, "batch_size": 1}},
+  "10": {"class_type": "KSampler", "inputs": {"model": ["1", 0], "seed": 1, "steps": 8, "cfg": 1, "sampler_name": "euler", "scheduler": "simple", "positive": ["6", 0], "negative": ["7", 0], "latent_image": ["5", 0], "denoise": 1}},
+  "11": {"class_type": "VAEDecode", "inputs": {"samples": ["10", 0], "vae": ["4", 0]}},
+  "12": {"class_type": "ImageScale", "inputs": {"image": ["11", 0], "upscale_method": "lanczos", "width": 1024, "height": 1024, "crop": "disabled"}},
+  "13": {"class_type": "VAEEncode", "inputs": {"pixels": ["12", 0], "vae": ["4", 0]}},
+  "14": {"class_type": "KSampler", "inputs": {"model": ["1", 0], "seed": 1, "steps": 8, "cfg": 1, "sampler_name": "euler", "scheduler": "simple", "positive": ["6", 0], "negative": ["7", 0], "latent_image": ["13", 0], "denoise": 0.5}},
+  "15": {"class_type": "VAEDecode", "inputs": {"samples": ["14", 0], "vae": ["4", 0]}},
+  "16": {"class_type": "SaveImage", "inputs": {"images": ["15", 0]}}
+}

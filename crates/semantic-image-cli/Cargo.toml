@@ -1,0 +1,43 @@
+[package]
+name = "semantic-image-cli"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Command line for semantic-image-local: local text-to-image"
+publish = false
+
+[[bin]]
+name = "semantic-image"
+path = "src/main.rs"
+
+[features]
+default = ["hub"]
+hub = ["semantic-image-local/hub", "semantic-image-core/hub"]
+metal = ["semantic-image-local/metal"]
+cuda = ["semantic-image-local/cuda"]
+
+[dependencies]
+anyhow = "1"
+axum = { version = "0.8", features = ["multipart"] }
+base64 = "0.22"
+futures-util = { version = "0.3", default-features = false }
+getrandom = "0.3"
+dirs = "6"
+clap = { version = "4.6", features = ["derive", "env"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
+semantic-image-core = { path = "../semantic-image-core", default-features = false }
+semantic-image-local = { path = "../semantic-image-local", default-features = false }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+indexmap = { version = "2", features = ["serde"] }
+serde_path_to_error = "0.1"
+serde_yaml_ng = "0.10"
+toml = "1"
+tokio = { version = "1", features = ["fs", "rt-multi-thread", "net", "sync", "macros", "signal", "time"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+[dev-dependencies]
+semantic-image-local = { path = "../semantic-image-local", default-features = false, features = ["test-util"] }
+tower = { version = "0.5", features = ["util"] }

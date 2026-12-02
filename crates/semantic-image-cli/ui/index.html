@@ -1,0 +1,266 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>semantic-image</title>
+  <link rel="stylesheet" href="/ui/style.css">
+</head>
+<body>
+  <header class="topbar">
+    <h1>semantic-image</h1>
+    <div id="key-box" class="key-box" hidden>
+      <label for="api-key">API key</label>
+      <input id="api-key" type="password" autocomplete="off" placeholder="sk-…">
+    </div>
+  </header>
+
+  <main class="layout">
+    <form id="form" class="panel form" autocomplete="off">
+      <section class="grid2 model-row">
+        <div class="field">
+          <label for="model">Model</label>
+          <select id="model"></select>
+        </div>
+        <div class="field">
+          <label for="mode">Mode</label>
+          <select id="mode"></select>
+        </div>
+      </section>
+      <div id="model-info" class="hint model-info"></div>
+
+      <section class="field">
+        <label for="prompt">Prompt</label>
+        <textarea id="prompt" rows="5" required autocomplete="off" placeholder="A casual smartphone photo of …"></textarea>
+      </section>
+
+      <section class="field">
+        <label for="negative">Negative prompt <span class="hint inline">(used only when CFG ≠ 1)</span></label>
+        <textarea id="negative" rows="2" autocomplete="off"></textarea>
+      </section>
+
+      <section class="field">
+        <label for="size">Size</label>
+        <div class="row">
+          <select id="size">
+            <option value="1024x1024">1024 × 1024 (1:1)</option>
+            <option value="1152x896">1152 × 896 (9:7)</option>
+            <option value="896x1152">896 × 1152 (7:9)</option>
+            <option value="1216x832">1216 × 832 (3:2)</option>
+            <option value="832x1216">832 × 1216 (2:3)</option>
+            <option value="1344x768">1344 × 768 (16:9)</option>
+            <option value="768x1344">768 × 1344 (9:16)</option>
+            <option value="768x768">768 × 768</option>
+            <option value="512x512">512 × 512</option>
+            <option value="custom">Custom…</option>
+          </select>
+          <input id="width" type="number" min="64" step="16" value="1024" aria-label="Width">
+          <span class="times">×</span>
+          <input id="height" type="number" min="64" step="16" value="1024" aria-label="Height">
+        </div>
+        <div class="row upscale-row" id="upscale-box" hidden>
+          <label for="upscale" class="inline-label">Upscale</label>
+          <select id="upscale">
+            <option value="none">None</option>
+          </select>
+          <select id="upscale-model" aria-label="Upscaler"></select>
+        </div>
+        <div id="upscale-out" class="hint" hidden></div>
+      </section>
+
+      <section class="grid3">
+        <div class="field">
+          <label for="steps">Steps</label>
+          <input id="steps" type="number" min="1" max="150" value="10">
+        </div>
+        <div class="field">
+          <label for="cfg">CFG</label>
+          <input id="cfg" type="number" min="0" max="30" step="0.1" value="1">
+        </div>
+        <div class="field">
+          <label for="n">Images</label>
+          <input id="n" type="number" min="1" max="4" value="1">
+        </div>
+      </section>
+
+      <section class="grid2">
+        <div class="field">
+          <label for="sampler">Sampler</label>
+          <select id="sampler"></select>
+        </div>
+        <div class="field">
+          <label for="scheduler">Scheduler</label>
+          <select id="scheduler"></select>
+        </div>
+      </section>
+
+      <section class="field">
+        <label for="seed">Seed</label>
+        <div class="row">
+          <label class="check"><input id="seed-random" type="checkbox" checked> Random</label>
+          <input id="seed" type="number" min="0" max="9007199254740991" step="1" value="1" disabled aria-label="Seed">
+        </div>
+      </section>
+
+      <section class="field refs" id="refs-section" hidden>
+        <div class="refs-head">
+          <label for="ref-file">Reference images <span id="ref-count" class="count"></span></label>
+          <span id="ref-experimental" class="badge experimental" hidden>experimental</span>
+        </div>
+        <div id="ref-list" class="ref-list"></div>
+        <input id="ref-file" type="file" accept="image/png,image/jpeg" multiple>
+        <div id="ref-hint" class="hint">1–3 photos of <b>one</b> character; describe the new
+          scene in the prompt and refer to the character naturally (“the woman”, “he”). The
+          photos are numbered “Picture 1…” for the model automatically. Extra photos are more
+          views of the same character (experimental). A face or head-and-shoulders crop leaves
+          the prompt the most freedom; ✂ crops a photo. Kept only in this page's memory.</div>
+      </section>
+
+      <details class="field" id="init-box">
+        <summary>Init image (img2img)</summary>
+        <div class="init">
+          <input id="init-file" type="file" accept="image/png,image/jpeg,image/webp">
+          <div id="init-preview" class="init-preview" hidden>
+            <img id="init-img" alt="Init image">
+            <button type="button" id="init-clear" class="link">Remove</button>
+          </div>
+          <label for="strength">Strength <output id="strength-out">0.60</output></label>
+          <input id="strength" type="range" min="0" max="1" step="0.05" value="0.6">
+          <div class="hint">How much of the schedule runs: lower keeps more of the image.</div>
+        </div>
+      </details>
+
+      <details class="field" id="lora-box">
+        <summary>LoRA</summary>
+        <div class="grid2 lora-row">
+          <div class="field">
+            <label for="lora">File <span class="hint inline">(models directory's Loras/)</span></label>
+            <select id="lora"><option value="">None</option></select>
+          </div>
+          <div class="field">
+            <label for="lora-strength">Strength</label>
+            <input id="lora-strength" type="number" min="-4" max="4" step="0.05" value="1">
+          </div>
+        </div>
+        <div class="hint">Merged into the model at load (on top of the mode's own LoRAs).</div>
+      </details>
+
+      <details class="field">
+        <summary>Advanced</summary>
+        <label class="check"><input id="eval-last" type="checkbox"> Evaluate the last step (exact ComfyUI parity, one step slower)</label>
+        <label class="check"><input id="cache-on" type="checkbox"> Step cache (approximate, faster)</label>
+        <div class="grid3">
+          <div class="field">
+            <label for="cache-threshold">Threshold</label>
+            <input id="cache-threshold" type="number" min="0" max="1" step="0.01" value="0.1" disabled>
+          </div>
+          <div class="field">
+            <label for="cache-warmup">Warmup</label>
+            <input id="cache-warmup" type="number" min="0" step="1" placeholder="default" disabled>
+          </div>
+          <div class="field">
+            <label for="cache-max">Max consecutive</label>
+            <input id="cache-max" type="number" min="1" step="1" placeholder="default" disabled>
+          </div>
+        </div>
+      </details>
+
+      <div class="actions">
+        <button id="generate" type="submit" class="primary">Generate</button>
+        <button id="cancel" type="button" class="danger" hidden>Cancel running</button>
+      </div>
+      <div id="error" class="error" hidden></div>
+    </form>
+
+    <div class="column">
+      <section class="panel output" id="progress-panel">
+        <h2>Generation</h2>
+        <p id="idle" class="hint">Choose the settings, then Generate. Progress and the result appear here.</p>
+        <div id="progress" class="progress" hidden>
+          <div class="progress-head">
+            <span class="phase-box"><span class="dot"></span><span id="phase">Starting…</span></span>
+            <span id="step-label"></span>
+          </div>
+          <div class="bar"><div id="bar-fill"></div></div>
+          <div class="stats">
+            <span>Elapsed <b id="elapsed">0 s</b></span>
+            <span>ETA <b id="eta">–</b></span>
+            <span>Step <b id="step-count">–</b></span>
+            <span>Per step <b id="step-time">–</b></span>
+          </div>
+          <div id="progress-error" class="error" hidden></div>
+        </div>
+        <figure id="preview-box" class="preview" hidden>
+          <img id="preview-img" alt="Live preview">
+          <figcaption id="preview-label" class="hint"></figcaption>
+        </figure>
+        <div id="current" class="current"></div>
+      </section>
+
+      <section class="panel queue-panel" id="queue-panel" hidden>
+        <div class="history-head">
+          <h2>Queue <span id="queue-count" class="count"></span></h2>
+          <button id="cancel-queued" type="button" class="link" hidden>Cancel all queued</button>
+        </div>
+        <ol id="queue" class="queue"></ol>
+      </section>
+
+    </div>
+
+    <section class="panel history-panel">
+      <div class="history-head">
+        <h2>History <span id="count" class="count"></span></h2>
+        <button id="clear" type="button" class="link" hidden>Clear all</button>
+      </div>
+      <p id="empty" class="hint">Images of this session. They are kept only in this page's memory.</p>
+      <div id="history" class="history"></div>
+    </section>
+  </main>
+
+  <dialog id="crop-dialog" class="crop-dialog" aria-label="Crop reference image">
+    <p class="hint">Drag a rectangle around the part to use (e.g. face, hair and some upper
+      body). This exact region is what the model sees, scaled to about 384×384.</p>
+    <div class="crop-stage" id="crop-stage">
+      <img id="crop-img" alt="Reference image to crop" draggable="false">
+      <div id="crop-rect" class="crop-rect" hidden></div>
+    </div>
+    <div class="crop-info"><span id="crop-size" class="hint"></span></div>
+    <div class="actions">
+      <button type="button" id="crop-full" class="link">Whole image</button>
+      <button type="button" id="crop-cancel">Cancel</button>
+      <button type="button" id="crop-apply" class="primary">Apply</button>
+    </div>
+  </dialog>
+
+  <dialog id="viewer" class="viewer" tabindex="-1" aria-label="Image">
+    <div class="viewer-stage" id="viewer-stage">
+      <img id="viewer-img" alt="">
+      <button id="viewer-prev" type="button" class="viewer-nav prev" title="Previous (←)" aria-label="Previous image">‹</button>
+      <button id="viewer-next" type="button" class="viewer-nav next" title="Next (→)" aria-label="Next image">›</button>
+      <button id="viewer-close" type="button" class="viewer-close" title="Close (Esc)" aria-label="Close">×</button>
+    </div>
+    <div class="viewer-info" id="viewer-info">
+      <dl id="viewer-meta" class="viewer-meta"></dl>
+      <div class="viewer-text">
+        <div class="viewer-text-head">
+          <span class="viewer-key">Prompt</span>
+          <button id="viewer-copy" type="button" class="link small">Copy</button>
+        </div>
+        <p id="viewer-prompt" class="viewer-prompt"></p>
+      </div>
+      <div class="viewer-text" id="viewer-negative-box" hidden>
+        <span class="viewer-key">Negative prompt</span>
+        <p id="viewer-negative" class="viewer-prompt muted"></p>
+      </div>
+      <div class="viewer-actions">
+        <button id="viewer-download" type="button" class="small">Download</button>
+        <button id="viewer-reuse" type="button" class="small">Reuse settings</button>
+        <button id="viewer-remove" type="button" class="small danger">Remove</button>
+        <span id="viewer-pos" class="hint viewer-pos"></span>
+      </div>
+    </div>
+  </dialog>
+
+  <script src="/ui/app.js"></script>
+</body>
+</html>

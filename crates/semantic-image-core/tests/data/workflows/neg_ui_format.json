@@ -1,0 +1,1 @@
+{"last_node_id": 2, "last_link_id": 1, "nodes": [{"id": 1, "type": "EmptySD3LatentImage", "widgets_values": [1024, 1024, 1]}, {"id": 2, "type": "SaveImage", "widgets_values": ["ComfyUI"]}], "links": [[1, 1, 0, 2, 0, "IMAGE"]], "version": 0.4}

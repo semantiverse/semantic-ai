@@ -6238,6 +6238,20 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "94143f37725109f92c262ed2cf5e59bce7498c01bcc1502d7b9afe439a4e9f49"
 
 [[package]]
+name = "semantic-embed-core"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "hf-hub",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokenizers",
+ "tracing",
+]
+
+[[package]]
 name = "semantic-image-cli"
 version = "0.1.0"
 dependencies = [

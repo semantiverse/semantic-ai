@@ -1,0 +1,50 @@
+# semantic-embed-core
+
+Model metadata and text preparation for local embedding and reranking.
+
+| Registry ID | Role | Dimensions | Query prefix |
+| --- | --- | --- | --- |
+| `arctic-embed-m-v2.0` | Default embedder | 768 or 256 | `query: ` |
+| `gte-multilingual-base` | Embedder | 128–768 | None |
+| `gte-multilingual-reranker-base` | Default reranker | Single score | None |
+
+All three models are multilingual and use the mGTE architecture with an
+8,192-token context window. Each registry ID pins a Hugging Face revision.
+Changes to the model's weights, tokenizer, pooling, or prompts require a new ID.
+
+```rust,no_run
+use semantic_embed_core::{
+    DEFAULT_EMBEDDER, EmbedError, InputType, ModelFiles, ModelSource,
+    TextTokenizer, TruncationPolicy, find,
+};
+
+fn main() -> Result<(), EmbedError> {
+    let spec = find(DEFAULT_EMBEDDER)?;
+    let files = ModelFiles::resolve(spec, &ModelSource::Hub)?;
+    let tokenizer = TextTokenizer::from_file(&files.tokenizer, spec, spec.default_max_tokens)?;
+    let queries = tokenizer.encode(
+        &["How does a search index work?"],
+        InputType::Query,
+        TruncationPolicy::Truncate,
+    )?;
+    println!("{} tokens, truncated: {}", queries[0].ids.len(), queries[0].truncated);
+    Ok(())
+}
+```
+
+The default `hub` feature reuses the Hugging Face cache and downloads missing
+files. It uses `HF_HOME` for the cache root and `HF_TOKEN` or the Hugging Face
+CLI login for authentication. Use `ModelSource::Dir` for a directory containing
+`config.json`, `tokenizer.json`, and `model.safetensors`. `ModelFiles::cached`
+checks availability locally. The `hub` feature can be disabled for local-only use.
+
+Use `InputType::Raw` for text already formatted by the caller. Token counts
+include special tokens. Encodings report truncation per item and leave padding
+to the caller. `plan_batches` groups indices by descending token length within
+a padded-token budget. For reranking, `encode_pairs` caps the query at one
+quarter of the limit and uses the remaining content budget for the document.
+
+`config::gte::GteConfig` reads the encoder config and exposes normalized RoPE
+frequencies through `rope_spec()?.inv_freq()`. Its tensor prefix is a loader
+hint. Use the tensor names in the weight file to verify it. Inference callers
+validate requested dimensions against `ModelSpec` before using `truncate_dims`.

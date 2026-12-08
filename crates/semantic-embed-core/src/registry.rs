@@ -1,0 +1,153 @@
+//! Immutable descriptors for the pinned Hugging Face models.
+
+use crate::EmbedError;
+
+pub const DEFAULT_EMBEDDER: &str = "arctic-embed-m-v2.0";
+pub const DEFAULT_RERANKER: &str = "gte-multilingual-reranker-base";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ModelKind {
+    Embedder,
+    Reranker,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Architecture {
+    Gte,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Pooling {
+    Cls,
+    LastToken,
+    Mean,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Metric {
+    Cosine,
+    Dot,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Prompts {
+    pub query: Option<&'static str>,
+    pub document: Option<&'static str>,
+}
+
+/// Static, versioned description of a registry model. Its semantics are immutable per ID.
+#[derive(Clone, Debug)]
+pub struct ModelSpec {
+    pub id: &'static str,
+    pub kind: ModelKind,
+    pub architecture: Architecture,
+    pub repo: &'static str,
+    /// Full Hugging Face commit SHA.
+    pub revision: &'static str,
+    /// SPDX license identifier.
+    pub license: &'static str,
+    pub gated: bool,
+    /// Native embedding dimensions. Rerankers use zero.
+    pub dims: u32,
+    /// Allowed reduced dimensions, in ascending order.
+    pub mrl_dims: &'static [u32],
+    /// Model context limit, including special tokens.
+    pub max_tokens: usize,
+    /// Default runtime context limit.
+    pub default_max_tokens: usize,
+    pub pooling: Pooling,
+    pub normalized: bool,
+    pub metric: Metric,
+    pub prompts: Prompts,
+    pub multilingual: bool,
+}
+
+const NO_PROMPTS: Prompts = Prompts {
+    query: None,
+    document: None,
+};
+
+const GTE_NATIVE_DIMS: u32 = 768;
+const GTE_MIN_DIMS: u32 = 128;
+const GTE_MRL_DIMS: [u32; (GTE_NATIVE_DIMS - GTE_MIN_DIMS) as usize] = {
+    let mut dims = [0; (GTE_NATIVE_DIMS - GTE_MIN_DIMS) as usize];
+    let mut index = 0;
+    while index < dims.len() {
+        dims[index] = GTE_MIN_DIMS + index as u32;
+        index += 1;
+    }
+    dims
+};
+
+static MODELS: &[ModelSpec] = &[
+    ModelSpec {
+        id: DEFAULT_EMBEDDER,
+        kind: ModelKind::Embedder,
+        architecture: Architecture::Gte,
+        repo: "Snowflake/snowflake-arctic-embed-m-v2.0",
+        revision: "95c2741480856aa9666782eb4afe11959938017f",
+        license: "Apache-2.0",
+        gated: false,
+        dims: 768,
+        mrl_dims: &[256],
+        max_tokens: 8192,
+        default_max_tokens: 2048,
+        pooling: Pooling::Cls,
+        normalized: true,
+        metric: Metric::Cosine,
+        prompts: Prompts {
+            query: Some("query: "),
+            document: None,
+        },
+        multilingual: true,
+    },
+    ModelSpec {
+        id: "gte-multilingual-base",
+        kind: ModelKind::Embedder,
+        architecture: Architecture::Gte,
+        repo: "Alibaba-NLP/gte-multilingual-base",
+        revision: "6dde5e2ebcac02a5459a3cf310346901fa1dc8ff",
+        license: "Apache-2.0",
+        gated: false,
+        dims: GTE_NATIVE_DIMS,
+        mrl_dims: &GTE_MRL_DIMS,
+        max_tokens: 8192,
+        default_max_tokens: 2048,
+        pooling: Pooling::Cls,
+        normalized: true,
+        metric: Metric::Cosine,
+        prompts: NO_PROMPTS,
+        multilingual: true,
+    },
+    ModelSpec {
+        id: DEFAULT_RERANKER,
+        kind: ModelKind::Reranker,
+        architecture: Architecture::Gte,
+        repo: "Alibaba-NLP/gte-multilingual-reranker-base",
+        revision: "9ba3cad4568fc0c9299265c963d1eb11df23840d",
+        license: "Apache-2.0",
+        gated: false,
+        dims: 0,
+        mrl_dims: &[],
+        max_tokens: 8192,
+        default_max_tokens: 512,
+        pooling: Pooling::Cls,
+        normalized: false,
+        metric: Metric::Dot,
+        prompts: NO_PROMPTS,
+        multilingual: true,
+    },
+];
+
+/// The supported models and their pinned artifacts.
+pub fn registry() -> &'static [ModelSpec] {
+    MODELS
+}
+
+/// Looks up a model by its exact registry ID.
+pub fn find(id: &str) -> Result<&'static ModelSpec, EmbedError> {
+    registry()
+        .iter()
+        .find(|spec| spec.id == id)
+        .ok_or_else(|| EmbedError::UnknownModel(id.into()))
+}

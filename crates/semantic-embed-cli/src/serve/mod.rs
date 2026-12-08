@@ -77,10 +77,10 @@ impl App {
 }
 
 fn router(app: App, api_key: Option<String>) -> Router {
-    // Four bytes per UTF-8 scalar, plus a bounded allowance for JSON framing.
+    // An escaped astral scalar takes 12 JSON bytes. Include room for framing.
     let max_body = app
         .max_request_chars
-        .saturating_mul(4)
+        .saturating_mul(12)
         .saturating_add(app.max_inputs.saturating_mul(32))
         .saturating_add(64 * 1024);
     let app = Arc::new(app);

@@ -29,6 +29,9 @@ pub(crate) struct Args {
     /// Padded token budget for reranking. Defaults to the runtime budget.
     #[arg(long)]
     rerank_batch_tokens: Option<usize>,
+    /// Candidate counts for the reranker sweep.
+    #[arg(long, value_delimiter = ',', default_value = "10,20,50")]
+    rerank_candidates: Vec<usize>,
     #[arg(long)]
     json: bool,
 }
@@ -67,6 +70,7 @@ pub(crate) fn run(
             query_samples: args.query_samples,
             batch_tokens: args.batch_tokens,
             sustained: args.sustained,
+            rerank_candidates: args.rerank_candidates,
         },
     )?;
     if args.json {
@@ -86,14 +90,10 @@ pub(crate) fn run(
             report.load_seconds, report.resident_kib
         );
         for row in report.measurements {
+            let (tail_label, tail) = row.p95_ms.map_or(("max", row.max_ms), |p95| ("p95", p95));
             print!(
-                "{} x{} ({} tokens/item, {}-token budget): p50 {:.2} ms, p95 {:.2} ms",
-                row.workload,
-                row.items,
-                row.tokens_per_item,
-                row.max_batch_tokens,
-                row.p50_ms,
-                row.p95_ms,
+                "{} x{} ({} tokens/item, {}-token budget): p50 {:.2} ms, {tail_label} {tail:.2} ms",
+                row.workload, row.items, row.tokens_per_item, row.max_batch_tokens, row.p50_ms,
             );
             if let Some((docs, tokens)) = row.docs_per_second.zip(row.tokens_per_second) {
                 print!(", {docs:.2} docs/s, {tokens:.0} tokens/s");

@@ -11,7 +11,6 @@ use crate::{
 
 const QUERY: &str = "How do urban trees help cool streets during the summer?";
 const MAX_SWEEP_TOKENS: usize = 8192;
-const CANDIDATE_COUNTS: [usize; 3] = [10, 20, 50];
 
 #[derive(Clone, Copy, Debug, Default)]
 pub enum Workload {
@@ -37,6 +36,7 @@ pub struct BenchSpec {
     pub batch_tokens: Vec<usize>,
     /// Include a 64-document request at the largest sweep budget.
     pub sustained: bool,
+    pub rerank_candidates: Vec<usize>,
 }
 
 impl Default for BenchSpec {
@@ -49,6 +49,7 @@ impl Default for BenchSpec {
             query_samples: 40,
             batch_tokens: vec![2048, 4096, 8192],
             sustained: false,
+            rerank_candidates: vec![10, 20, 50],
         }
     }
 }
@@ -74,7 +75,9 @@ pub struct Measurement {
     pub max_batch_tokens: usize,
     pub tokens_per_item: usize,
     pub p50_ms: f64,
-    pub p95_ms: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub p95_ms: Option<f64>,
+    pub max_ms: f64,
     pub docs_per_second: Option<f64>,
     pub tokens_per_second: Option<f64>,
     pub samples: Vec<Sample>,
@@ -106,9 +109,16 @@ pub fn run(id: &str, bench: &BenchSpec) -> Result<BenchReport, EmbedError> {
             "benchmark requires 8–512 doc tokens, 1–64 batch items, budgets up to 8192 tokens, positive samples and at least 30 query samples".into(),
         ));
     }
-    if model.kind == ModelKind::Reranker && !matches!(bench.workload, Workload::All) {
+    if model.kind == ModelKind::Reranker
+        && (!matches!(bench.workload, Workload::All)
+            || bench.rerank_candidates.is_empty()
+            || bench
+                .rerank_candidates
+                .iter()
+                .any(|count| !(1..=50).contains(count)))
+    {
         return Err(EmbedError::InvalidInput(
-            "select the all workload to benchmark a reranker".into(),
+            "select the all workload and 1–50 candidates per reranking case".into(),
         ));
     }
     let files = ModelFiles::cached(model, &bench.load.source)
@@ -189,16 +199,24 @@ pub fn run(id: &str, bench: &BenchSpec) -> Result<BenchReport, EmbedError> {
         ModelKind::Reranker => {
             let reranker = CrossEncoder::from_files(model, &files, &bench.load)?;
             report.loaded(start);
-            let corpus = corpus(reranker.tokenizer(), InputType::Raw, bench.doc_tokens, 50)?;
+            let corpus = corpus(
+                reranker.tokenizer(),
+                InputType::Raw,
+                bench.doc_tokens,
+                *bench
+                    .rerank_candidates
+                    .iter()
+                    .max()
+                    .expect("validated candidates"),
+            )?;
             let docs: Vec<_> = corpus.iter().map(String::as_str).collect();
-            for items in CANDIDATE_COUNTS {
-                let tokens = reranker.tokenizer().encode_pairs(
-                    QUERY,
-                    &docs[..1],
-                    TruncationPolicy::Error,
-                )?[0]
+            let tokens =
+                reranker
+                    .tokenizer()
+                    .encode_pairs(QUERY, &docs[..1], TruncationPolicy::Error)?[0]
                     .ids
                     .len();
+            for &items in &bench.rerank_candidates {
                 report.measurements.push(measure(
                     "rerank",
                     items,
@@ -263,7 +281,8 @@ fn measure<T>(
         max_batch_tokens,
         tokens_per_item,
         p50_ms,
-        p95_ms: times[count - count / 20 - 1],
+        p95_ms: (count >= 20).then(|| times[count - count / 20 - 1]),
+        max_ms: times[count - 1],
         docs_per_second,
         tokens_per_second: docs_per_second.map(|rate| rate * tokens_per_item as f64),
         samples,
@@ -284,29 +303,45 @@ fn corpus(
         "Les parcs et les arbres réduisent la chaleur dans les quartiers résidentiels.",
         "街路樹は夏の日差しを遮り、歩道の温度を下げます。",
     ];
+    let overhead = tokenizer.count_tokens("", input_type)?;
+    let target = tokens.checked_sub(overhead).ok_or_else(|| {
+        EmbedError::InvalidInput("document token target is too small for the model's prompt".into())
+    })?;
+    let lengths = PASSAGES
+        .iter()
+        .map(|passage| {
+            tokenizer
+                .count_tokens(passage, input_type)
+                .map(|size| size.saturating_sub(overhead).max(1))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
     let mut seed = 42u64;
     (0..count)
         .map(|_| {
             let mut text = String::new();
-            for _ in 0..tokens {
-                if tokenizer.count_tokens(&text, input_type)? >= tokens {
-                    break;
-                }
+            let mut estimated = 0;
+            while estimated < target {
                 seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
-                text.push_str(PASSAGES[(seed >> 32) as usize % PASSAGES.len()]);
+                let index = (seed >> 32) as usize % PASSAGES.len();
+                text.push_str(PASSAGES[index]);
                 text.push(' ');
+                estimated += lengths[index];
             }
-            text.truncate(text.trim_end().len());
-            while tokenizer.count_tokens(&text, input_type)? > tokens {
-                if text.is_empty() {
-                    return Err(EmbedError::InvalidInput(
-                        "document token target is too small for the model's prompt".into(),
-                    ));
+            // Search word boundaries, then verify the exact count with the model tokenizer.
+            let boundaries: Vec<_> = std::iter::once(0)
+                .chain(text.match_indices(' ').map(|(index, _)| index))
+                .collect();
+            let (mut low, mut high) = (0, boundaries.len());
+            while low + 1 < high {
+                let middle = (low + high) / 2;
+                if tokenizer.count_tokens(&text[..boundaries[middle]], input_type)? <= tokens {
+                    low = middle;
+                } else {
+                    high = middle;
                 }
-                text.truncate(text.rfind(' ').unwrap_or(0));
             }
-            // Fill the gap left by trimming at word boundaries. "tree" is
-            // one token in each supported model.
+            text.truncate(boundaries[low]);
+            // "tree" fills the gap one token at a time in the supported tokenizers.
             let missing = tokens - tokenizer.count_tokens(&text, input_type)?;
             text.push_str(&" tree".repeat(missing));
             if tokenizer.count_tokens(&text, input_type)? != tokens {

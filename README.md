@@ -384,9 +384,11 @@ to require Bearer authentication on `/v1/*`.
 Requests default to at most 512 inputs and 4,194,304 text characters. A separate byte limit
 applies to the serialized JSON body. The shared inference queue defaults to 64 jobs,
 including jobs in active or coalesced batches. Saturated admission returns HTTP 429 with
-`Retry-After: 1`. Reranks always use the interactive lane, alongside embeddings of up to
-eight inputs. The worker checks that lane between forwards. Use `"truncate": false` on
-either endpoint to reject inputs exceeding the default runtime limits of 2,048 tokens
+`Retry-After: 1`. Body reads time out after 10 seconds with HTTP 408.
+On Ctrl-C, queued requests and pending batches are dropped with HTTP 503.
+An in-flight forward can finish. Reranks and embeddings of up to eight inputs use the
+interactive lane, which the worker checks between forwards. Use `"truncate": false` on either
+endpoint to reject inputs exceeding the default runtime limits of 2,048 tokens
 per embedding and 512 tokens per query/document pair.
 
 For a Semantic OpenAI-compatible space, set the base URL to `http://127.0.0.1:8095/v1`

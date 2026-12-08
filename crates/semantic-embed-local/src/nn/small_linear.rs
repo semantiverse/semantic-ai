@@ -58,7 +58,9 @@ impl CustomOp2 for SmallLinear {
         weight_layout: &Layout,
     ) -> Result<(CpuStorage, Shape), Error> {
         let (rows, inputs) = x_layout.shape().dims2()?;
-        let (outputs, _) = weight_layout.shape().dims2()?;
+        let (outputs, weight_inputs) = weight_layout.shape().dims2()?;
+        assert_eq!(weight_inputs, inputs);
+        assert!(inputs.is_multiple_of(8));
         let x = values(x, x_layout)?;
         let weights = values(weights, weight_layout)?;
         // Partition by output channel so each worker can read its weights
@@ -95,8 +97,13 @@ fn values<'a>(storage: &'a CpuStorage, layout: &Layout) -> Result<&'a [f32], Err
     Ok(&storage.as_slice::<f32>()?[start..end])
 }
 
+/// Computes one dot product for each input row against the supplied weight row.
+///
+/// # Safety
+/// The CPU must support AVX2 and FMA. The weight width must be divisible by
+/// eight, and `x` must hold `ROWS` complete contiguous rows of that width.
 #[target_feature(enable = "avx2,fma")]
-fn dot<const ROWS: usize>(x: &[f32], weight: &[f32]) -> [f32; ROWS] {
+unsafe fn dot<const ROWS: usize>(x: &[f32], weight: &[f32]) -> [f32; ROWS] {
     let inputs = weight.len();
     let mut accum = [_mm256_setzero_ps(); ROWS];
     for offset in (0..inputs).step_by(8) {
@@ -121,35 +128,71 @@ fn dot<const ROWS: usize>(x: &[f32], weight: &[f32]) -> [f32; ROWS] {
 mod tests {
     use candle_core::Device;
     use candle_nn::Module;
+    use rand::{Rng, SeedableRng, rngs::StdRng};
 
     use super::*;
 
     #[test]
-    fn short_projection_matches_candle_with_offset_weights() -> Result<(), Error> {
+    fn short_projection_matches_candle_across_shapes() -> Result<(), Error> {
         if !is_x86_feature_detected!("avx2") || !is_x86_feature_detected!("fma") {
             return Ok(());
         }
         let device = Device::Cpu;
-        let weights = Tensor::arange(0f32, 257.0 * 256.0, &device)?
-            .affine(0.01, 0.)?
-            .sin()?
-            .reshape((257, 256))?
-            .narrow(0, 1, 256)?;
-        let bias = Tensor::arange(0f32, 256.0, &device)?.affine(0.001, 0.)?;
-        let linear = Linear::new(weights, Some(bias));
+        let mut rng = StdRng::seed_from_u64(42);
         let pool = rayon::ThreadPoolBuilder::new()
             .num_threads(8)
             .build()
             .unwrap();
-        for (batch, sequence) in [(1, 1), (1, 4), (2, 9)] {
-            let input = Tensor::arange(0f32, (batch * sequence * 256) as f32, &device)?
-                .affine(0.025, 0.)?
-                .cos()?
-                .reshape((batch, sequence, 256))?;
-            let expected = linear.forward(&input)?;
-            let actual = pool.install(|| forward(&linear, &input))?.unwrap();
-            let delta = (expected - actual)?.abs()?.max_all()?.to_scalar::<f32>()?;
-            assert!(delta < 1e-4, "projection max absolute error {delta}");
+        for inputs in [256, 264, 768, 3072] {
+            for outputs in [256, 264, 1000] {
+                let weights = (0..(outputs + 1) * inputs)
+                    .map(|_| rng.random_range(-0.1f32..0.1))
+                    .collect();
+                let weights = Tensor::from_vec(weights, (outputs + 1, inputs), &device)?
+                    .narrow(0, 1, outputs)?;
+                let bias = (0..outputs)
+                    .map(|_| rng.random_range(-0.1f32..0.1))
+                    .collect();
+                let bias = Tensor::from_vec(bias, outputs, &device)?;
+                let linear = Linear::new(weights, Some(bias));
+                for rows in 1..=24 {
+                    let x = (0..rows * inputs)
+                        .map(|_| rng.random_range(-1f32..1.))
+                        .collect();
+                    let x = Tensor::from_vec(x, (1, rows, inputs), &device)?;
+                    let expected = linear.forward(&x)?;
+                    let actual = pool.install(|| forward(&linear, &x))?.unwrap();
+                    let delta = (expected - actual)?.abs()?.max_all()?.to_scalar::<f32>()?;
+                    assert!(
+                        delta < 1e-4,
+                        "{rows} × {inputs} × {outputs}: max error {delta}"
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn short_projection_defers_unsupported_inputs_to_candle() -> Result<(), Error> {
+        let device = Device::Cpu;
+        let weights = Tensor::ones((256, 256), DType::F32, &device)?;
+        let linear = Linear::new(weights, None);
+        let pool = |threads| {
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(threads)
+                .build()
+                .unwrap()
+        };
+        let wide = pool(8);
+        let normal = Tensor::ones((2, 256), DType::F32, &device)?;
+        assert!(pool(4).install(|| forward(&linear, &normal))?.is_none());
+        for x in [
+            Tensor::ones((25, 256), DType::F32, &device)?,
+            Tensor::ones((256, 2), DType::F32, &device)?.t()?,
+            normal.to_dtype(DType::F64)?,
+        ] {
+            assert!(wide.install(|| forward(&linear, &x))?.is_none());
         }
         Ok(())
     }

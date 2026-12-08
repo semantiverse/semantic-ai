@@ -329,7 +329,7 @@ fn run(shared: &Shared, backend: &mut impl Backend) {
 
     loop {
         // Keep any partially processed bulk set parked while interactive jobs are ready.
-        let mut lanes = shared.lanes.lock().unwrap();
+        let mut lanes = shared.lanes.lock().unwrap_or_else(PoisonError::into_inner);
         if shared.slots.is_closed() {
             return;
         }
@@ -350,7 +350,12 @@ fn run(shared: &Shared, backend: &mut impl Backend) {
             drop(lanes);
             bulk = Work::new(jobs, backend);
         } else {
-            drop(shared.ready.wait(lanes).unwrap());
+            drop(
+                shared
+                    .ready
+                    .wait(lanes)
+                    .unwrap_or_else(PoisonError::into_inner),
+            );
         }
     }
 }
@@ -460,6 +465,22 @@ impl Work {
                             let output = pending.outputs.into_iter().map(Option::unwrap).collect();
                             pending.job.finish(Reply::Complete(output));
                         }
+                    }
+                }
+                Err(EmbedError::InvalidInput(_) | EmbedError::Tokenizer(_))
+                    if locations
+                        .iter()
+                        .any(|(request, _)| *request != locations[0].0) =>
+                {
+                    // Retry each job separately. Return to the scheduler between retries
+                    // so newly arrived interactive work retains priority.
+                    let mut retries = vec![Vec::new(); self.jobs.len()];
+                    for ((request, index), input) in locations.into_iter().zip(inputs) {
+                        self.jobs[request].as_mut().unwrap().job.inputs[index] = input;
+                        retries[request].push((request, index));
+                    }
+                    for batch in retries.into_iter().rev().filter(|batch| !batch.is_empty()) {
+                        self.batches.push_front(batch);
                     }
                 }
                 Err(error) => {

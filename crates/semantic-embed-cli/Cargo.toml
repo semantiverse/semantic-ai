@@ -32,6 +32,8 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
 [dev-dependencies]
+futures-util = { version = "0.3", default-features = false }
+tokio = { version = "1", features = ["test-util"] }
 base64 = "0.22"
 semantic-embed-local = { path = "../semantic-embed-local", default-features = false, features = ["test-util"] }
 tower = { version = "0.5", features = ["util"] }

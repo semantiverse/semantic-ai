@@ -511,6 +511,7 @@ enum Action {
 struct TestBackend {
     actions: VecDeque<Action>,
     forwards: Arc<Mutex<Vec<usize>>>,
+    invalid_input: Option<Vec<u32>>,
 }
 
 impl Backend for TestBackend {
@@ -533,6 +534,12 @@ impl Backend for TestBackend {
                 release.recv_timeout(TIMEOUT).unwrap();
             }
             Some(Action::Success) | None => {}
+        }
+        if inputs
+            .iter()
+            .any(|input| self.invalid_input.as_ref() == Some(&input.ids))
+        {
+            return Err(EmbedError::InvalidInput("bad encoded input".into()));
         }
         let Operation::Embed { dims, .. } = operation else {
             panic!("test backend expects embeddings");
@@ -698,6 +705,154 @@ async fn admission_rejects_excess_requests_before_the_inference_queue_fills() {
             .unwrap()
             .unwrap();
         assert_eq!(response.status(), StatusCode::NO_CONTENT);
+    }
+    queue.close();
+    worker.join().unwrap();
+}
+
+#[tokio::test]
+async fn shared_forward_errors_are_scoped_to_affected_jobs() {
+    for input_error in [false, true] {
+        let (_dir, targets) = checkpoints();
+        let invalid = targets[0]
+            .tokenizer
+            .encode(&["b"], InputType::Raw, TruncationPolicy::Error)
+            .unwrap()
+            .remove(0)
+            .ids;
+        let (started, running) = oneshot::channel();
+        let (release, resume) = mpsc::channel();
+        let forwards = Arc::new(Mutex::new(Vec::new()));
+        let mut backend = TestBackend {
+            actions: [Action::Gate {
+                started,
+                release: resume,
+            }]
+            .into(),
+            forwards: forwards.clone(),
+            invalid_input: input_error.then_some(invalid),
+        };
+        if !input_error {
+            backend
+                .actions
+                .push_back(Action::Error(EmbedError::Inference(
+                    "shared forward failed".into(),
+                )));
+        }
+        let (queue, worker) = worker::spawn_test(3, backend);
+        let router = app(targets, Loaded::default(), queue.clone(), None);
+        let send_inputs = |input: Value| {
+            let router = router.clone();
+            tokio::spawn(async move {
+                send(
+                    &router,
+                    "/v1/embeddings",
+                    Some(json!({"input": input})),
+                    None,
+                )
+                .await
+                .0
+            })
+        };
+        let gate = send_inputs(json!("a"));
+        tokio::time::timeout(TIMEOUT, running)
+            .await
+            .unwrap()
+            .unwrap();
+        tokio::time::timeout(TIMEOUT, queue.submitted())
+            .await
+            .unwrap();
+        // Wait for each enqueue before releasing the worker so both bulk jobs coalesce.
+        let first = send_inputs(json!(vec!["a"; 9]));
+        tokio::time::timeout(TIMEOUT, queue.submitted())
+            .await
+            .unwrap();
+        let second = send_inputs(json!(vec!["b"; 9]));
+        tokio::time::timeout(TIMEOUT, queue.submitted())
+            .await
+            .unwrap();
+        release.send(()).unwrap();
+        assert_eq!(
+            tokio::time::timeout(TIMEOUT, gate).await.unwrap().unwrap(),
+            StatusCode::OK
+        );
+        let first = tokio::time::timeout(TIMEOUT, first).await.unwrap().unwrap();
+        let second = tokio::time::timeout(TIMEOUT, second)
+            .await
+            .unwrap()
+            .unwrap();
+        if input_error {
+            assert_eq!(first, StatusCode::OK);
+            assert_eq!(second, StatusCode::BAD_REQUEST);
+        } else {
+            assert_eq!(first, StatusCode::INTERNAL_SERVER_ERROR);
+            assert_eq!(second, StatusCode::INTERNAL_SERVER_ERROR);
+        }
+        assert!(
+            forwards.lock().unwrap()[1] > 9,
+            "the failed forward must contain both requests"
+        );
+        post(&router, "/v1/embeddings", json!({"input": "a"})).await;
+        queue.close();
+        worker.join().unwrap();
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn slow_uploads_release_admission_after_timeout() {
+    use axum::body::Bytes;
+    use std::convert::Infallible;
+
+    let (_dir, targets) = checkpoints();
+    let (queue, worker) = worker::spawn_test(1, TestBackend::default());
+    let router = app(targets, Loaded::default(), queue.clone(), None);
+    for _ in 0..=BLOCKING_THREADS + 1 {
+        let request = Request::post("/v1/embeddings")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from_stream(futures_util::stream::pending::<
+                Result<Bytes, Infallible>,
+            >()))
+            .unwrap();
+        let response =
+            tokio::time::timeout(Duration::from_secs(11), router.clone().oneshot(request))
+                .await
+                .unwrap()
+                .unwrap();
+        assert_eq!(response.status(), StatusCode::REQUEST_TIMEOUT);
+    }
+    queue.close();
+    worker.join().unwrap();
+}
+
+#[tokio::test]
+async fn escaped_astral_scalars_use_the_character_limit() {
+    let (_dir, targets) = checkpoints();
+    let (queue, worker) = worker::spawn_test(1, TestBackend::default());
+    let max_request_chars = 16_384;
+    let router = router(
+        App {
+            targets,
+            loaded: Loaded::default(),
+            queue: queue.clone(),
+            max_inputs: 1,
+            max_request_chars,
+        },
+        None,
+    );
+    for (count, expected) in [
+        (max_request_chars, StatusCode::OK),
+        (max_request_chars + 1, StatusCode::PAYLOAD_TOO_LARGE),
+    ] {
+        let body = format!(r#"{{"input":"{}"}}"#, r"\uD83D\uDE00".repeat(count));
+        let request = Request::post("/v1/embeddings")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(body))
+            .unwrap();
+        let response = tokio::time::timeout(TIMEOUT, router.clone().oneshot(request))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(response.status(), expected);
     }
     queue.close();
     worker.join().unwrap();

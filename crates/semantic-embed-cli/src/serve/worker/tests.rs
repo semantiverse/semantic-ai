@@ -175,3 +175,65 @@ async fn failed_forward_leaves_other_coalesced_jobs_running() {
         (21..30).map(|id| id as f32).collect::<Vec<_>>()
     );
 }
+
+struct PanickingLocal {
+    local: Local,
+    panic_next: bool,
+}
+
+impl Backend for PanickingLocal {
+    fn limits(&mut self, target: &Target) -> Result<(usize, usize), EmbedError> {
+        self.local.limits(target)?;
+        Ok((8, 512))
+    }
+
+    fn forward(
+        &mut self,
+        target: &Target,
+        operation: Operation,
+        inputs: &[Encoded],
+    ) -> Result<Vec<Output>, EmbedError> {
+        assert!(
+            !std::mem::take(&mut self.panic_next),
+            "injected forward panic"
+        );
+        self.local.forward(target, operation, inputs)
+    }
+
+    fn reset(&mut self, target: &Target) {
+        self.local.reset(target);
+    }
+}
+
+#[tokio::test]
+async fn panic_evicts_model_and_next_batch_reloads_it() {
+    let (_dir, targets) = checkpoints();
+    let target = &targets[0];
+    let (first, failed) = job(target, [5; 9], 32);
+    let (second, recovered) = job(target, [6; 9], 32);
+    let loaded = Loaded::default();
+    let mut backend = PanickingLocal {
+        local: Local {
+            models: HashMap::new(),
+            loaded: loaded.clone(),
+        },
+        panic_next: true,
+    };
+    let mut work = Work::new(vec![first, second], &mut backend).unwrap();
+    assert!(loaded.lock().unwrap().contains(target.spec.id));
+    assert!(!work.step(&mut backend));
+    assert!(matches!(
+        tokio::time::timeout(TIMEOUT, failed)
+            .await
+            .unwrap()
+            .unwrap(),
+        Reply::Failed(Failure::Internal)
+    ));
+    assert!(!loaded.lock().unwrap().contains(target.spec.id));
+    assert!(!work.step(&mut backend));
+    assert!(loaded.lock().unwrap().contains(target.spec.id));
+    assert!(work.step(&mut backend));
+    let outputs = vectors(recovered).await;
+    assert_eq!(outputs.len(), 9);
+    assert!(outputs.into_iter().all(f32::is_finite));
+}

@@ -1,10 +1,10 @@
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 
 use axum::{
     Extension, Json,
     body::Bytes,
-    extract::{Request, State, rejection::BytesRejection},
-    http::{HeaderMap, StatusCode, header},
+    extract::{FromRequest, Request, State},
+    http::{StatusCode, header},
     middleware::Next,
     response::{IntoResponse, Response},
 };
@@ -146,8 +146,11 @@ pub(super) async fn admit(
     Ok(response)
 }
 
-fn body(headers: &HeaderMap, value: Result<Bytes, BytesRejection>) -> Result<Bytes, ApiError> {
-    let is_json = headers
+const BODY_READ_TIMEOUT: Duration = Duration::from_secs(10);
+
+async fn body(request: Request) -> Result<Bytes, ApiError> {
+    let is_json = request
+        .headers()
         .get(header::CONTENT_TYPE)
         .and_then(|value| value.to_str().ok())
         .and_then(|value| value.parse::<mime::Mime>().ok())
@@ -161,13 +164,21 @@ fn body(headers: &HeaderMap, value: Result<Bytes, BytesRejection>) -> Result<Byt
             "Expected a JSON request body",
         ));
     }
-    value.map_err(|error| {
-        let status = match error.status() {
-            StatusCode::PAYLOAD_TOO_LARGE => StatusCode::PAYLOAD_TOO_LARGE,
-            _ => StatusCode::BAD_REQUEST,
-        };
-        ApiError::new(status, error.body_text())
-    })
+    tokio::time::timeout(BODY_READ_TIMEOUT, Bytes::from_request(request, &()))
+        .await
+        .map_err(|_| {
+            ApiError::new(
+                StatusCode::REQUEST_TIMEOUT,
+                "Timed out reading request body",
+            )
+        })?
+        .map_err(|error| {
+            let status = match error.status() {
+                StatusCode::PAYLOAD_TOO_LARGE => StatusCode::PAYLOAD_TOO_LARGE,
+                _ => StatusCode::BAD_REQUEST,
+            };
+            ApiError::new(status, error.body_text())
+        })
 }
 
 fn parse<T: DeserializeOwned>(body: &Bytes) -> Result<T, ApiError> {
@@ -359,7 +370,11 @@ async fn submit(
             StatusCode::INTERNAL_SERVER_ERROR,
             "Model service failed",
         )),
-        Err(_) => Err(SubmitError::Closed.into()),
+        Err(_) if app.queue.is_closed() => Err(SubmitError::Closed.into()),
+        Err(_) => Err(ApiError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Inference worker dropped the reply",
+        )),
     }
 }
 
@@ -390,10 +405,9 @@ enum Vector {
 pub(super) async fn embed(
     State(app): State<Arc<App>>,
     Extension(admission): Extension<Admission>,
-    headers: HeaderMap,
-    request: Result<Bytes, BytesRejection>,
+    request: Request,
 ) -> Result<Response, ApiError> {
-    let bytes = body(&headers, request)?;
+    let bytes = body(request).await?;
     let (target, operation, inputs, format) = blocking(&admission, {
         let app = app.clone();
         move || {
@@ -498,10 +512,9 @@ struct DocumentText<'a> {
 pub(super) async fn rerank(
     State(app): State<Arc<App>>,
     Extension(admission): Extension<Admission>,
-    headers: HeaderMap,
-    request: Result<Bytes, BytesRejection>,
+    request: Request,
 ) -> Result<Response, ApiError> {
-    let bytes = body(&headers, request)?;
+    let bytes = body(request).await?;
     let (target, inputs, top_n, documents) = blocking(&admission, {
         let app = app.clone();
         move || {

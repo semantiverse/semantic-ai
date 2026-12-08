@@ -2,14 +2,15 @@
 
 Model metadata and text preparation for local embedding and reranking.
 
-| Registry ID | Role | Dimensions | Query prefix |
-| --- | --- | --- | --- |
-| `arctic-embed-m-v2.0` | Default embedder | 768 or 256 | `query: ` |
-| `gte-multilingual-base` | Embedder | 128–768 | None |
-| `gte-multilingual-reranker-base` | Default reranker | Single score | None |
+| Registry ID | Role | License | Dimensions | Query prefix | Document prefix | CPU class | Context |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| `arctic-embed-m-v2.0` | Default embedder | Apache-2.0 | 768 or 256 | `query: ` | None | mGTE | 8,192 |
+| `gte-multilingual-base` | Embedder | Apache-2.0 | 128–768 | None | None | mGTE | 8,192 |
+| `gte-multilingual-reranker-base` | Default reranker | Apache-2.0 | Single score | None | None | mGTE | 8,192 |
+| `multilingual-e5-small` | Embedder | MIT | 384 fixed | `query: ` | `passage: ` | Fast | 512 |
+| `mmarco-mMiniLMv2-L12-H384` | Reranker | Apache-2.0 | Single score | None | None | Fast | 512 |
 
-All three models are multilingual and use the mGTE architecture with an
-8,192-token context window. Each registry ID pins a Hugging Face revision.
+All models are multilingual. Each registry ID pins a Hugging Face revision.
 Changes to the model's weights, tokenizer, pooling, or prompts require a new ID.
 
 ```rust,no_run
@@ -50,3 +51,7 @@ document the remaining content budget.
 frequencies through `rope_spec()?.inv_freq()`. Its tensor prefix is a loader
 hint. Use the tensor names in the weight file to verify it. Inference callers
 use `ModelSpec::validate_dims` before using `truncate_dims`.
+
+`config::EncoderConfig` reads the architecture selected by the registry and
+sets the checkpoint context cap. BERT indexes positions from zero. XLM-R uses
+the padding index for padding and starts live positions at the next index.

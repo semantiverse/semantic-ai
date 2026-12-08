@@ -143,13 +143,8 @@ fn weights(tiny: TinyGte) -> Result<HashMap<String, Tensor>, candle_core::Error>
     let hidden = tiny.hidden;
     let inter = tiny.inter;
 
-    let mut add = |name: String, shape: &[usize], center: f32, dtype| {
-        let values = (0..shape.iter().product())
-            .map(|_| center + rng.random_range(-0.15f32..0.15))
-            .collect::<Vec<_>>();
-        let tensor = Tensor::from_vec(values, shape, &Device::Cpu)?.to_dtype(dtype)?;
-        tensors.insert(name, tensor);
-        Ok::<(), candle_core::Error>(())
+    let mut add = |name, shape: &[usize], center, dtype| {
+        insert_weight(&mut tensors, &mut rng, name, shape, center, dtype)
     };
     let mut encoder =
         |name, shape: &[usize], center, dtype| add(format!("{prefix}{name}"), shape, center, dtype);
@@ -199,6 +194,138 @@ fn weights(tiny: TinyGte) -> Result<HashMap<String, Tensor>, candle_core::Error>
         add("classifier.bias".into(), &[1], 0.0, f32)?;
     }
     Ok(tensors)
+}
+
+fn insert_weight(
+    tensors: &mut HashMap<String, Tensor>,
+    rng: &mut StdRng,
+    name: String,
+    shape: &[usize],
+    center: f32,
+    dtype: DType,
+) -> Result<(), candle_core::Error> {
+    let values = (0..shape.iter().product())
+        .map(|_| center + rng.random_range(-0.15f32..0.15))
+        .collect::<Vec<_>>();
+    let tensor = Tensor::from_vec(values, shape, &Device::Cpu)?.to_dtype(dtype)?;
+    tensors.insert(name, tensor);
+    Ok(())
+}
+
+/// Writes a small E5-style BERT encoder or XLM-R classifier into a temp directory.
+pub fn tiny_bert_model(classify: bool) -> Result<(tempfile::TempDir, ModelFiles), EmbedError> {
+    let dir = tempfile::tempdir()?;
+    let files = ModelFiles {
+        config: dir.path().join("config.json"),
+        tokenizer: dir.path().join("tokenizer.json"),
+        weights: dir.path().join("model.safetensors"),
+    };
+    let (hidden, inter, vocab, layers) = (32, 64, 300, 2);
+    let (model, prefix, types, pad, positions) = if classify {
+        ("xlm-roberta", "roberta.", 1, 1, 14)
+    } else {
+        ("bert", "", 2, 0, 12)
+    };
+    let config = json!({
+        "model_type": model,
+        "hidden_act": "gelu",
+        "hidden_size": hidden,
+        "intermediate_size": inter,
+        "num_attention_heads": 4,
+        "num_hidden_layers": layers,
+        "max_position_embeddings": positions,
+        "type_vocab_size": types,
+        "pad_token_id": pad,
+        "layer_norm_eps": 1e-5,
+        "vocab_size": vocab,
+    });
+    fs::write(&files.config, config.to_string())?;
+    write_tokenizer(&files.tokenizer, vocab)?;
+
+    let mut tensors = HashMap::new();
+    let mut rng = StdRng::seed_from_u64(42);
+    let mut write_weights = || -> Result<(), candle_core::Error> {
+        let mut add = |name, shape: &[usize], center, dtype| {
+            insert_weight(&mut tensors, &mut rng, name, shape, center, dtype)
+        };
+        let mut encoder = |name: &str, shape: &[usize], center| {
+            add(format!("{prefix}{name}"), shape, center, DType::F32)
+        };
+        for (name, shape, center) in [
+            (
+                "embeddings.word_embeddings.weight",
+                &[vocab, hidden][..],
+                0.0,
+            ),
+            (
+                "embeddings.position_embeddings.weight",
+                &[positions, hidden],
+                0.0,
+            ),
+            (
+                "embeddings.token_type_embeddings.weight",
+                &[types, hidden],
+                0.0,
+            ),
+            ("embeddings.LayerNorm.weight", &[hidden], 1.0),
+            ("embeddings.LayerNorm.bias", &[hidden], 0.0),
+        ] {
+            encoder(name, shape, center)?;
+        }
+        for layer in 0..layers {
+            for (name, inputs, outputs) in [
+                ("attention.self.query", hidden, hidden),
+                ("attention.self.key", hidden, hidden),
+                ("attention.self.value", hidden, hidden),
+                ("attention.output.dense", hidden, hidden),
+                ("intermediate.dense", hidden, inter),
+                ("output.dense", inter, hidden),
+            ] {
+                encoder(
+                    &format!("encoder.layer.{layer}.{name}.weight"),
+                    &[outputs, inputs],
+                    0.0,
+                )?;
+                encoder(
+                    &format!("encoder.layer.{layer}.{name}.bias"),
+                    &[outputs],
+                    0.0,
+                )?;
+            }
+            for name in ["attention.output.LayerNorm", "output.LayerNorm"] {
+                encoder(
+                    &format!("encoder.layer.{layer}.{name}.weight"),
+                    &[hidden],
+                    1.0,
+                )?;
+                encoder(
+                    &format!("encoder.layer.{layer}.{name}.bias"),
+                    &[hidden],
+                    0.0,
+                )?;
+            }
+        }
+        if classify {
+            for (name, outputs) in [("dense", hidden), ("out_proj", 1)] {
+                add(
+                    format!("classifier.{name}.weight"),
+                    &[outputs, hidden],
+                    0.0,
+                    DType::F32,
+                )?;
+                add(
+                    format!("classifier.{name}.bias"),
+                    &[outputs],
+                    0.0,
+                    DType::F32,
+                )?;
+            }
+        }
+        Ok(())
+    };
+    write_weights().map_err(config_error)?;
+    safetensors::save(&tensors, &files.weights).map_err(config_error)?;
+    Ok((dir, files))
 }
 
 /// Overrides the attention score budget to exercise query blocking with small inputs.

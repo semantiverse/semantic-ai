@@ -2,7 +2,7 @@ use std::path::Path;
 
 use semantic_embed_local::{
     CrossEncoder, EmbedError, LoadOptions, ModelFiles, ModelKind, ModelSpec, TextEmbedder,
-    TextTokenizer, config::gte::GteConfig,
+    TextTokenizer, config::EncoderConfig,
 };
 
 use crate::source;
@@ -26,13 +26,8 @@ impl Target {
             ..options.clone()
         };
         let files = ModelFiles::resolve(spec, &options.source)?;
-        let config = GteConfig::from_file(&files.config)?;
-        // Use the same context cap as the local runtime so pre-encoded inputs fit both.
-        let max_tokens = options
-            .max_tokens
-            .unwrap_or(spec.default_max_tokens)
-            .min(spec.max_tokens)
-            .min(config.max_position_embeddings);
+        let config = EncoderConfig::from_file(spec.architecture, &files.config)?;
+        let max_tokens = config.context_limit(spec, options.max_tokens);
         let tokenizer = TextTokenizer::from_file(&files.tokenizer, spec, max_tokens)?;
         Ok(Self {
             spec,

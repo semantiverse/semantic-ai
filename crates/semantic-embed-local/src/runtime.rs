@@ -1,15 +1,21 @@
 use std::borrow::Borrow;
 
 use candle_core::Tensor;
-use semantic_embed_core::config::gte::GteConfig;
+use semantic_embed_core::config::{EncoderConfig, bert::PositionIds};
 
 use crate::{
     EmbedError, Encoded, LoadOptions, ModelFiles, ModelKind, ModelSpec, Pooling, TextTokenizer,
-    config_error, find, inference_error, nn::gte::GteEncoder,
+    config_error, find, inference_error,
+    nn::{bert::BertEncoder, gte::GteEncoder},
 };
 
+enum Encoder {
+    Gte(GteEncoder),
+    Bert(BertEncoder),
+}
+
 pub(crate) struct Runtime {
-    model: GteEncoder,
+    model: Encoder,
     pub(crate) tokenizer: TextTokenizer,
     options: LoadOptions,
     pub(crate) attention_score_budget: usize,
@@ -38,36 +44,72 @@ impl Runtime {
                 "batch limits must be positive".into(),
             ));
         }
-        let config = GteConfig::from_file(&files.config)?;
-        let rope = config.rope_spec()?;
-        if kind == ModelKind::Embedder
-            && (spec.pooling != Pooling::Cls || spec.dims as usize != config.hidden_size)
-        {
-            return Err(EmbedError::Config(
-                "mGTE embeddings require CLS pooling and dimensions matching the hidden size"
-                    .into(),
-            ));
-        }
-        let max_tokens = options
-            .max_tokens
-            .unwrap_or(spec.default_max_tokens)
-            .min(spec.max_tokens)
-            .min(config.max_position_embeddings);
-        let tokenizer = TextTokenizer::from_file(&files.tokenizer, spec, max_tokens)?;
-        if tokenizer.pad_id() != config.pad_token_id {
-            return Err(EmbedError::Config(
-                "tokenizer and model config disagree on the padding ID".into(),
-            ));
-        }
-        let model = GteEncoder::load(
-            &config,
-            rope,
-            max_tokens,
-            &files.weights,
-            &options.device,
-            kind == ModelKind::Reranker,
-        )
-        .map_err(config_error)?;
+        let config = EncoderConfig::from_file(spec.architecture, &files.config)?;
+        let max_tokens = config.context_limit(spec, options.max_tokens);
+        let tokenizer = |pad_id: Option<u32>| {
+            let tokenizer = TextTokenizer::from_file(&files.tokenizer, spec, max_tokens)?;
+            if pad_id.is_some_and(|id| id != tokenizer.pad_id()) {
+                return Err(EmbedError::Config(
+                    "tokenizer and model config disagree on the padding ID".into(),
+                ));
+            }
+            Ok(tokenizer)
+        };
+        let classify = kind == ModelKind::Reranker;
+        let (model, tokenizer) = match config {
+            EncoderConfig::Gte(config) => {
+                let rope = config.rope_spec()?;
+                if !classify
+                    && (spec.pooling != Pooling::Cls || spec.dims as usize != config.hidden_size)
+                {
+                    return Err(EmbedError::Config(
+                        "mGTE embeddings require CLS pooling and dimensions matching the hidden size"
+                            .into(),
+                    ));
+                }
+                let tokenizer = tokenizer(Some(config.pad_token_id))?;
+                let model = GteEncoder::load(
+                    &config,
+                    rope,
+                    tokenizer.max_tokens(),
+                    &files.weights,
+                    &options.device,
+                    classify,
+                )
+                .map_err(config_error)?;
+                (Encoder::Gte(model), tokenizer)
+            }
+            EncoderConfig::Bert(config) => {
+                if classify {
+                    if config.position_ids != PositionIds::PaddingOffset
+                        || config.type_vocab_size != 1
+                    {
+                        return Err(EmbedError::Config(
+                            "BERT-family reranking requires an XLM-R classification checkpoint with one token type".into(),
+                        ));
+                    }
+                } else if spec.pooling != Pooling::Mean || spec.dims as usize != config.hidden_size
+                {
+                    return Err(EmbedError::Config(
+                        "BERT embeddings require mean pooling and dimensions matching the hidden size".into(),
+                    ));
+                }
+                // BERT positions are independent of padding IDs. E5 pads with the
+                // tokenizer's ID even though its config lists a different one.
+                let pad_id = (config.position_ids == PositionIds::PaddingOffset)
+                    .then_some(config.pad_token_id);
+                let tokenizer = tokenizer(pad_id)?;
+                let model = BertEncoder::load(
+                    &config,
+                    tokenizer.max_tokens(),
+                    &files.weights,
+                    &options.device,
+                    classify,
+                )
+                .map_err(config_error)?;
+                (Encoder::Bert(model), tokenizer)
+            }
+        };
         Ok(Self {
             model,
             tokenizer,
@@ -125,9 +167,13 @@ impl Runtime {
         } else {
             None
         };
-        self.model
-            .predict(&ids, mask.as_ref(), self.attention_score_budget)
-            .map_err(inference_error)
+        let mask = mask.as_ref();
+        let budget = self.attention_score_budget;
+        match &self.model {
+            Encoder::Gte(model) => model.predict(&ids, mask, budget),
+            Encoder::Bert(model) => model.predict(&ids, mask, budget),
+        }
+        .map_err(inference_error)
     }
 }
 

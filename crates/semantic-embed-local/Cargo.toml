@@ -4,7 +4,7 @@ version = "0.1.0"
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Local mGTE text embedding and cross-encoder reranking on Candle"
+description = "Local text embedding and cross-encoder reranking on Candle"
 publish = false
 
 [features]

@@ -1,4 +1,5 @@
 mod attention;
+pub(crate) mod bert;
 pub(crate) mod gte;
 mod rope;
 #[cfg(target_arch = "x86_64")]

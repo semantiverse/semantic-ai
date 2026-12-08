@@ -343,6 +343,9 @@ loaders), other upscale nodes (use `UpscaleModelLoader` + `ImageUpscaleWithModel
 [`semantic-embed-cli`](crates/semantic-embed-cli) runs the pinned multilingual models in
 [`semantic-embed-local`](crates/semantic-embed-local) on Candle. The defaults are
 `arctic-embed-m-v2.0` for embeddings and `gte-multilingual-reranker-base` for reranking.
+Select `multilingual-e5-small` and `mmarco-mMiniLMv2-L12-H384` for the fast CPU tier.
+See the [registry model table](crates/semantic-embed-core/README.md) for licenses,
+prompts, and context limits.
 
 ```sh
 cargo build --release -p semantic-embed-cli
@@ -355,6 +358,7 @@ printf '%s\n' 'First document' 'Second document' | se embed --input-type documen
 se rerank --query "How does local inference work?" --top-n 1 "Runs on CPU." "Paris is in France."
 se serve --bind 127.0.0.1:8095
 se bench --model arctic-embed-m-v2.0 --json
+se serve --embedder multilingual-e5-small --reranker mmarco-mMiniLMv2-L12-H384
 ```
 
 `embed` writes one JSONL record per input with its index, token count, truncation flag, and
@@ -388,17 +392,19 @@ including jobs in active or coalesced batches. Saturated admission returns HTTP 
 On Ctrl-C, queued requests and pending batches are dropped with HTTP 503.
 An in-flight forward can finish. Reranks and embeddings of up to eight inputs use the
 interactive lane, which the worker checks between forwards. Use `"truncate": false` on either
-endpoint to reject inputs exceeding the default runtime limits of 2,048 tokens
-per embedding and 512 tokens per query/document pair.
+endpoint to reject inputs exceeding the selected model's runtime limit. The
+default embedder uses 2,048 tokens, E5 uses 512, and both rerankers use 512
+per query/document pair.
 
 For a Semantic OpenAI-compatible space, set the base URL to `http://127.0.0.1:8095/v1`
 and leave `input_type` unset so the server embeds the client-rendered text as given.
-Both embedding models use normalized vectors and cosine similarity.
+All embedding models use normalized vectors and cosine similarity.
 
 | Model | Dimensions | `query_template` | `document_template` |
 | --- | --- | --- | --- |
 | `arctic-embed-m-v2.0` | 768 or 256 | `query: {text}` | unset |
 | `gte-multilingual-base` | 128–768 | unset | unset |
+| `multilingual-e5-small` | 384 fixed | `query: {text}` | `passage: {text}` |
 
 Clients without templates can send `"input_type": "query"` or `"input_type": "document"`
 to apply the corresponding model prefix. The models endpoint publishes the prefixes and

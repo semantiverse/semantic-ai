@@ -13,6 +13,7 @@ pub enum ModelKind {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Architecture {
+    Bert,
     Gte,
 }
 
@@ -170,6 +171,45 @@ static MODELS: &[ModelSpec] = &[
         prompts: NO_PROMPTS,
         multilingual: true,
     },
+    ModelSpec {
+        id: "multilingual-e5-small",
+        kind: ModelKind::Embedder,
+        architecture: Architecture::Bert,
+        repo: "intfloat/multilingual-e5-small",
+        revision: "614241f622f53c4eeff9890bdc4f31cfecc418b3",
+        license: "MIT",
+        gated: false,
+        dims: 384,
+        mrl_dims: MrlDims::Fixed,
+        max_tokens: 512,
+        default_max_tokens: 512,
+        pooling: Pooling::Mean,
+        normalized: true,
+        metric: Metric::Cosine,
+        prompts: Prompts {
+            query: Some("query: "),
+            document: Some("passage: "),
+        },
+        multilingual: true,
+    },
+    ModelSpec {
+        id: "mmarco-mMiniLMv2-L12-H384",
+        kind: ModelKind::Reranker,
+        architecture: Architecture::Bert,
+        repo: "cross-encoder/mmarco-mMiniLMv2-L12-H384-v1",
+        revision: "1427fd652930e4ba29e8149678df786c240d8825",
+        license: "Apache-2.0",
+        gated: false,
+        dims: 0,
+        mrl_dims: MrlDims::Fixed,
+        max_tokens: 512,
+        default_max_tokens: 512,
+        pooling: Pooling::Cls,
+        normalized: false,
+        metric: Metric::Dot,
+        prompts: NO_PROMPTS,
+        multilingual: true,
+    },
 ];
 
 /// The supported models and their pinned artifacts.
@@ -201,6 +241,9 @@ mod tests {
             ("gte-multilingual-base", Some(768), Some(768)),
             ("gte-multilingual-base", Some(769), None),
             (DEFAULT_RERANKER, None, None),
+            ("multilingual-e5-small", None, Some(384)),
+            ("multilingual-e5-small", Some(256), None),
+            ("mmarco-mMiniLMv2-L12-H384", None, None),
         ] {
             let model = find(id).unwrap();
             assert_eq!(

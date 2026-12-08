@@ -87,6 +87,51 @@ workload. The comparison also changes the worker count and activates the
 short-query kernel at eight workers, so it cannot isolate the kernel's
 contribution.
 
+## Fast CPU tier comparison
+
+Run the following loop with the same release binary and corpus settings.
+Each block runs both embedders and both rerankers, reversing each pair
+in even blocks. All runs use eight workers and one checkpoint per process.
+
+```sh
+for block in 1 2 3 4 5; do
+  embedders="arctic-embed-m-v2.0 multilingual-e5-small"
+  rerankers="gte-multilingual-reranker-base mmarco-mMiniLMv2-L12-H384"
+  if [ $((block % 2)) -eq 0 ]; then
+    embedders="multilingual-e5-small arctic-embed-m-v2.0"
+    rerankers="mmarco-mMiniLMv2-L12-H384 gte-multilingual-reranker-base"
+  fi
+  for model in $embedders; do
+    "$bin" --threads 8 bench --model "$model" --samples 2 --query-samples 30 \
+      --batch-tokens 4096 --json > "$model-$block.json"
+  done
+  for model in $rerankers; do
+    candidates=20
+    if [ "$model" = mmarco-mMiniLMv2-L12-H384 ]; then candidates=10,20,50; fi
+    "$bin" --threads 8 bench --model "$model" --samples 2 \
+      --rerank-candidates "$candidates" --json > "$model-$block.json"
+  done
+done
+```
+
+The same-session comparison used the eight-vCPU Ryzen 9 9950X VM.
+Bulk batches contained 16 documents, queries contained 18 tokens, and
+rerank pairs contained 271 tokens. Bulk throughput divides the batch
+size by the pooled median batch time. Load values are median 1-, 5-, and
+15-minute Linux load averages at the start of timed samples. The
+one-minute load ranged from 2.91 to 8.40 during the session.
+
+| Model | Workload | Samples | Result | Load average |
+| --- | --- | ---: | ---: | --- |
+| `arctic-embed-m-v2.0` | Query p50 / p95 (ms) | 150 | 50.77 / 73.12 | 7.32 / 4.56 / 4.62 |
+| `arctic-embed-m-v2.0` | Bulk at 256 tokens (docs/s) | 10 | 3.62 | 7.47 / 4.66 / 4.66 |
+| `multilingual-e5-small` | Query p50 / p95 (ms) | 150 | 14.10 / 19.34 | 7.68 / 4.85 / 4.72 |
+| `multilingual-e5-small` | Bulk at 256 tokens (docs/s) | 10 | 9.48 | 7.74 / 4.87 / 4.72 |
+| `gte-multilingual-reranker-base` | Rerank 20 p50 / max (s) | 10 | 6.44 / 7.77 | 7.63 / 5.03 / 4.78 |
+| `mmarco-mMiniLMv2-L12-H384` | Rerank 10 p50 / max (s) | 10 | 1.04 / 1.24 | 7.65 / 5.11 / 4.81 |
+| `mmarco-mMiniLMv2-L12-H384` | Rerank 20 p50 / max (s) | 10 | 2.13 / 2.44 | 7.67 / 5.16 / 4.83 |
+| `mmarco-mMiniLMv2-L12-H384` | Rerank 50 p50 / max (s) | 10 | 5.42 / 5.97 | 7.98 / 5.33 / 4.89 |
+
 ## Runtime defaults and CPU budgets
 
 The runtime defaults are 4,096 padded tokens and 64 items per forward.
@@ -94,11 +139,11 @@ The CLI defaults to physical cores capped by
 `std::thread::available_parallelism()`. These measurements use one
 token budget and do not establish an optimum for batch limits.
 
-This VM encoded about 3.7–4.2 Arctic chunks/s at 256 tokens per chunk
-(roughly 940–1,080 tokens/s). Chunking and database writes add their own
-time. For Semantic's CPU reranker, start with at most 10 candidates when
-the request has a several-second budget. The observed median was 2.51–2.83 s
-for 10 and 5.70–6.00 s for 20. For tighter budgets, reduce the candidate
+The four- and eight-worker runs encoded about 3.7–4.2 Arctic chunks/s
+at 256 tokens per chunk (roughly 940–1,080 tokens/s). Chunking and database
+writes add their own time. With the default GTE reranker, start with at
+most 10 candidates when the request has a several-second budget. The
+four- and eight-worker median was 2.51–2.83 s for 10 and 5.70–6.00 s for 20. For tighter budgets, reduce the candidate
 count or serve the first-stage ranking. Treat these figures as shared-VM
 planning numbers. Measure on the target laptop before setting a latency
 budget.

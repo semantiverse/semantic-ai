@@ -1,9 +1,9 @@
 use semantic_embed_local::{
-    CrossEncoder, EmbedError, LoadOptions, RerankOptions, TruncationPolicy,
-    testing::{TinyGte, TinyHead},
+    CrossEncoder, EmbedError, LoadOptions, ModelFiles, ModelSpec, RerankOptions, TruncationPolicy,
+    testing::{TinyGte, TinyHead, tiny_bert_model},
 };
 
-use super::common::{RERANK, close};
+use super::common::{RERANK, XLM_R_RERANK, close};
 
 #[test]
 fn reranking_preserves_scores_across_order_and_batch_splitting_and_reports_usage() {
@@ -17,10 +17,19 @@ fn reranking_preserves_scores_across_order_and_batch_splitting_and_reports_usage
     }
     .temp_model()
     .unwrap();
+    let (_xlm_r_dir, xlm_r) = tiny_bert_model(true).unwrap();
+    for (spec, files) in [(&RERANK, &files), (&XLM_R_RERANK, &xlm_r)] {
+        check_reranking_batches(spec, files);
+    }
+}
+
+fn check_reranking_batches(spec: &'static ModelSpec, files: &ModelFiles) {
+    // Includes both a truncated pair that uses the last available position
+    // and shorter pairs that are right-padded in the mixed-length batch.
     let documents = ["c", "a b c d e f a b c d", "d e", "c"];
     let query = "a b";
     let options = RerankOptions::default();
-    let batched = CrossEncoder::from_files(&RERANK, &files, &LoadOptions::default()).unwrap();
+    let batched = CrossEncoder::from_files(spec, files, &LoadOptions::default()).unwrap();
     let base = batched.rerank(query, &documents, &options).unwrap();
     assert_eq!(base.tokens, 7 + 12 + 8 + 7);
     assert_eq!(base.truncated, [1]);
@@ -41,8 +50,8 @@ fn reranking_preserves_scores_across_order_and_batch_splitting_and_reports_usage
     }
 
     let serial = CrossEncoder::from_files(
-        &RERANK,
-        &files,
+        spec,
+        files,
         &LoadOptions {
             max_batch_items: 1,
             ..LoadOptions::default()

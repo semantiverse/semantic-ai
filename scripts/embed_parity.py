@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Regenerate WP2 fixtures with torch 2.10.0+cpu and transformers 4.51.3."""
+"""Regenerate embedding and reranking fixtures with torch 2.10.0+cpu and transformers 4.51.3."""
 
 import argparse
 import json
@@ -27,6 +27,14 @@ MODELS = {
         "Alibaba-NLP/gte-multilingual-reranker-base",
         "9ba3cad4568fc0c9299265c963d1eb11df23840d",
     ),
+    "multilingual-e5-small": (
+        "intfloat/multilingual-e5-small",
+        "614241f622f53c4eeff9890bdc4f31cfecc418b3",
+    ),
+    "mmarco-mMiniLMv2-L12-H384": (
+        "cross-encoder/mmarco-mMiniLMv2-L12-H384-v1",
+        "1427fd652930e4ba29e8149678df786c240d8825",
+    ),
 }
 CODE_REVISION = "40ced75c3017eb27626c9d4ea981bde21a2662f4"
 RETRIEVAL = [
@@ -50,14 +58,16 @@ DOCUMENTS = [
 def generate(model_id):
     repo, revision = MODELS[model_id]
     arctic = model_id.startswith("arctic")
-    reranker = "reranker" in model_id
+    e5 = model_id == "multilingual-e5-small"
+    mmarco = model_id == "mmarco-mMiniLMv2-L12-H384"
+    reranker = "reranker" in model_id or mmarco
     config_path = hf_hub_download(repo, "config.json", revision=revision)
     tokenizer = PreTrainedTokenizerFast(
         tokenizer_file=hf_hub_download(repo, "tokenizer.json", revision=revision),
         pad_token="<pad>",
     )
-    kwargs = dict(revision=revision, trust_remote_code=True)
-    if arctic:
+    kwargs = dict(revision=revision, trust_remote_code=not (e5 or mmarco))
+    if arctic or e5 or mmarco:
         config = AutoConfig.from_pretrained(repo, **kwargs)
     else:
         # The pinned checkpoints store the native linear parameters. The original
@@ -80,8 +90,9 @@ def generate(model_id):
         }
         kwargs["code_revision"] = CODE_REVISION
 
-    config.unpad_inputs = False
-    config.use_memory_efficient_attention = False
+    if not (e5 or mmarco):
+        config.unpad_inputs = False
+        config.use_memory_efficient_attention = False
     cls = AutoModelForSequenceClassification if reranker else AutoModel
     if not reranker:
         kwargs["add_pooling_layer"] = False
@@ -92,10 +103,35 @@ def generate(model_id):
         raise RuntimeError(f"Incomplete reference checkpoint: {loading}")
     model.eval()
     if reranker:
-        pairs = tokenizer([QUERY] * len(DOCUMENTS), DOCUMENTS, padding=True, return_tensors="pt")
+        documents = DOCUMENTS
+        limits = {}
+        if mmarco:
+            documents = DOCUMENTS + ["Le pain est fait de farine et d'eau. " * 120]
+            limits = dict(truncation="only_second", max_length=512)
+        pairs = tokenizer([QUERY] * len(documents), documents, padding=True,
+                          return_tensors="pt", **limits)
         logits = model(input_ids=pairs.input_ids, attention_mask=pairs.attention_mask).logits.flatten()
-        return dict(query=QUERY, documents=DOCUMENTS, logits=logits.tolist(),
+        # mMARCO's repository sets Identity as the default CrossEncoder activation.
+        # Apply sigmoid explicitly to compare the Rust API's scores.
+        return dict(query=QUERY, documents=documents, logits=logits.tolist(),
                     scores=logits.sigmoid().tolist())
+
+    if e5:
+        roles = ["query" if i in (0, 2) else "document" for i in range(len(RETRIEVAL))]
+        prompted = [
+            ("query: " if role == "query" else "passage: ") + text
+            for role, text in zip(roles, RETRIEVAL)
+        ]
+        inputs = tokenizer(prompted, padding=True, truncation=True, max_length=512,
+                           return_tensors="pt")
+        hidden = model(input_ids=inputs.input_ids, attention_mask=inputs.attention_mask)
+        mask = inputs.attention_mask.bool().unsqueeze(-1)
+        pooled = hidden.last_hidden_state.masked_fill(~mask, 0).sum(dim=1) / mask.sum(dim=1)
+        vectors = torch.nn.functional.normalize(pooled)
+        return dict(embeddings=[
+            dict(text=text, role=role, vector=[round(x, 6) for x in vector.tolist()])
+            for text, role, vector in zip(RETRIEVAL, roles, vectors)
+        ])
 
     embeddings = []
     for index, text in enumerate(RETRIEVAL):

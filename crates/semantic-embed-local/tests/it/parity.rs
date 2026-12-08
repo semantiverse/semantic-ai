@@ -78,6 +78,16 @@ fn parity_gte() {
     );
 }
 
+#[test]
+#[ignore = "loads the pinned multilingual-e5-small model"]
+fn parity_e5_small() {
+    let model = TextEmbedder::load("multilingual-e5-small", &LoadOptions::default()).unwrap();
+    verify_embeddings(
+        &model,
+        include_str!("../data/parity/multilingual-e5-small.json"),
+    );
+}
+
 #[derive(Deserialize)]
 struct RerankFixture {
     query: String,
@@ -89,11 +99,24 @@ struct RerankFixture {
 #[test]
 #[ignore = "downloads the pinned gte-multilingual-reranker-base model"]
 fn parity_reranker() {
-    let expected: RerankFixture = serde_json::from_str(include_str!(
-        "../data/parity/gte-multilingual-reranker-base.json"
-    ))
-    .unwrap();
-    let model = CrossEncoder::load(DEFAULT_RERANKER, &LoadOptions::default()).unwrap();
+    verify_reranker(
+        DEFAULT_RERANKER,
+        include_str!("../data/parity/gte-multilingual-reranker-base.json"),
+    );
+}
+
+#[test]
+#[ignore = "loads the pinned mMARCO MiniLM model"]
+fn parity_mmarco() {
+    verify_reranker(
+        "mmarco-mMiniLMv2-L12-H384",
+        include_str!("../data/parity/mmarco-mMiniLMv2-L12-H384.json"),
+    );
+}
+
+fn verify_reranker(id: &str, fixture: &str) {
+    let expected: RerankFixture = serde_json::from_str(fixture).unwrap();
+    let model = CrossEncoder::load(id, &LoadOptions::default()).unwrap();
     let docs: Vec<_> = expected.documents.iter().map(String::as_str).collect();
     let actual = model
         .rerank(&expected.query, &docs, &RerankOptions::default())
@@ -119,6 +142,6 @@ fn parity_reranker() {
         "max logit delta: {max_logit_delta}"
     );
     println!(
-        "Reranker order {order:?}, max score delta {max_score_delta:.8}, max logit delta {max_logit_delta:.8}"
+        "{id} order {order:?}, max score delta {max_score_delta:.8}, max logit delta {max_logit_delta:.8}"
     );
 }

@@ -1,6 +1,6 @@
 # semantic-embed-local
 
-Local multilingual mGTE embedding and pairwise reranking using Candle. The default
+Local multilingual embedding and pairwise reranking using Candle. The default
 `hub` feature downloads the registry's pinned artifacts. Set
 `LoadOptions::source` to `ModelSource::Dir` for directories containing
 `config.json`, `tokenizer.json`, and `model.safetensors`. For custom model
@@ -58,6 +58,23 @@ behind a process-wide semaphore to serialize forwards across models. Candle
 reads `CANDLE_NUM_THREADS` and `RAYON_NUM_THREADS` when initializing its CPU
 pools. Set thread limits in the application before the first tensor operation.
 
+## Fast CPU models
+
+The [model registry](../semantic-embed-core/README.md) lists licenses, dimensions,
+and prompts. The fast CPU tier uses 12-layer, 384-hidden BERT-family checkpoints
+with XLM-R Unigram tokenizers and a 512-token limit. See the [E5 model card](https://huggingface.co/intfloat/multilingual-e5-small/blob/614241f622f53c4eeff9890bdc4f31cfecc418b3/README.md)
+and [mMARCO model card](https://huggingface.co/cross-encoder/mmarco-mMiniLMv2-L12-H384-v1/blob/1427fd652930e4ba29e8149678df786c240d8825/README.md).
+
+- `multilingual-e5-small` averages the final states over visible tokens and
+  normalizes the vector. The tokenizer pads with ID 1, while the BERT config
+  lists ID 0. Inference uses the tokenizer's padding ID, a length-based mask,
+  and zero-based absolute positions. The checkpoint has 250,037 word embedding
+  rows and the tokenizer has 250,002 entries.
+- `mmarco-mMiniLMv2-L12-H384` uses XLM-R positions with padding index 1 and
+  classifies the first token with a dense layer, tanh, and a scalar projection.
+  The pinned sentence-transformers config defaults to identity on the logit.
+  This crate applies sigmoid to expose scores through its reranking API.
+
 ## Semantic spaces
 
 Use text for both query and document modalities, cosine distance, and normalized
@@ -67,6 +84,7 @@ vectors. Keep one model ID and dimension per space.
 | --- | --- | --- | --- |
 | `arctic-embed-m-v2.0` | 768 default, 256 for a smaller index | `query: {text}` | None |
 | `gte-multilingual-base` | 768 default, any integer from 128 to 768 | None | None |
+| `multilingual-e5-small` | 384 fixed | `query: {text}` | `passage: {text}` |
 
 Set `dimensions_override` for a non-default dimension and pass that dimension
 in `EmbedOptions::dims`. Use `InputType::Raw` when Semantic already applied
@@ -74,7 +92,8 @@ the space template. Use `info().max_batch_items` and
 `info().max_input_chars` for descriptor limits. The character limit is
 advisory. Report actual truncation from the results.
 
-Use `gte-multilingual-reranker-base` to rerank retrieved text candidates.
+Use `gte-multilingual-reranker-base` or the fast CPU tier's
+`mmarco-mMiniLMv2-L12-H384` to rerank retrieved text candidates.
 Pass the query and candidates directly, and map each result to its index and
 score for Semantic's reranker interface.
 
@@ -90,8 +109,11 @@ the same loader. The ignored tests download real checkpoints and can be run
 in separate processes to keep memory usage low.
 
 ```sh
-for model in arctic gte reranker; do
-    CARGO_BUILD_JOBS=3 cargo test -p semantic-embed-local "parity_${model}" -- --ignored --nocapture --test-threads=2
+export CARGO_BUILD_JOBS=3
+for model in arctic gte reranker e5_small mmarco; do
+    nix --extra-experimental-features 'nix-command flakes' develop --command \
+        cargo test --offline --quiet --message-format=short --release -p semantic-embed-local \
+        "parity_${model}" -- --ignored --nocapture --test-threads=2
 done
 ```
 

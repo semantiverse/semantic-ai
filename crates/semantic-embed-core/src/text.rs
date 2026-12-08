@@ -1,4 +1,4 @@
-//! Tokenization, prompt application, and right truncation for mGTE models.
+//! Tokenization, prompt application, and right truncation for text models.
 
 use std::{borrow::Cow, path::Path};
 

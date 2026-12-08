@@ -61,7 +61,7 @@ impl Attention {
     }
 }
 
-fn attend(
+pub(super) fn attend(
     q: &Tensor,
     k: &Tensor,
     v: &Tensor,

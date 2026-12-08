@@ -1,0 +1,37 @@
+[package]
+name = "semantic-embed-cli"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Local text embedding and reranking CLI and HTTP server"
+publish = false
+
+[[bin]]
+name = "semantic-embed"
+path = "src/main.rs"
+
+[features]
+default = ["hub"]
+hub = ["semantic-embed-local/hub"]
+cuda = ["semantic-embed-local/cuda"]
+metal = ["semantic-embed-local/metal"]
+
+[dependencies]
+anyhow = "1"
+axum = "0.8"
+clap = { version = "4.6", features = ["derive", "env"] }
+num_cpus = "1"
+semantic-embed-local = { path = "../semantic-embed-local", default-features = false }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+subtle = "2"
+tokio = { version = "1", features = ["rt-multi-thread", "net", "sync", "macros", "signal", "time"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+[dev-dependencies]
+base64 = "0.22"
+semantic-embed-local = { path = "../semantic-embed-local", default-features = false, features = ["test-util"] }
+tower = { version = "0.5", features = ["util"] }
+tempfile = "3"

@@ -337,3 +337,62 @@ than one output chain, ControlNet / IPAdapter / masks, Qwen-Image edit condition
 reference mode), `SamplerCustom*` (use `KSampler`), `CheckpointLoaderSimple` (use separate
 loaders), other upscale nodes (use `UpscaleModelLoader` + `ImageUpscaleWithModel` after
 `VAEDecode`).
+
+## Text embeddings and reranking
+
+[`semantic-embed-cli`](crates/semantic-embed-cli) runs the pinned multilingual models in
+[`semantic-embed-local`](crates/semantic-embed-local) on Candle. The defaults are
+`arctic-embed-m-v2.0` for embeddings and `gte-multilingual-reranker-base` for reranking.
+
+```sh
+cargo build --release -p semantic-embed-cli
+alias se=target/release/semantic-embed
+
+se models
+se models --fetch-defaults
+se embed --input-type query --dims 256 "What is semantic search?"
+printf '%s\n' 'First document' 'Second document' | se embed --input-type document
+se rerank --query "How does local inference work?" --top-n 1 "Runs on CPU." "Paris is in France."
+se serve --bind 127.0.0.1:8095
+```
+
+`embed` writes one JSONL record per input with its index, token count, truncation flag, and
+vector. `rerank` writes a JSON array in descending score order. Both read one input per
+stdin line when given no positional texts. Global options include `--threads` (defaults to
+physical cores), `--model-dir DIR` (reads `DIR/<model-id>`), and
+`--device cpu|cuda[:index]|metal` (GPU backends need their respective build feature).
+
+The server exposes `POST /v1/embeddings` (OpenAI text inputs, optional `dimensions` and
+`encoding_format`), `POST /v1/rerank` (query and string or `{"text": "..."}` documents),
+`GET /v1/models`, `GET /v1/models/{id}`, and `GET /health`. For example:
+
+```sh
+curl -sS http://127.0.0.1:8095/v1/embeddings \
+  -H 'Content-Type: application/json' \
+  -d '{"input":"example","dimensions":256,"input_type":"query"}'
+curl -sS http://127.0.0.1:8095/v1/rerank \
+  -H 'Content-Type: application/json' \
+  -d '{"query":"example","documents":["one","two"],"top_n":1,"return_documents":true}'
+```
+
+By default both models load on first use. Supply `--embedder` or `--reranker` to serve
+only the listed IDs, or `--preload` to load configured weights before accepting requests.
+Set `SEMANTIC_EMBED_API_KEY` or `--api-key` to require Bearer authentication on `/v1/*`.
+Requests default to at most 512 inputs and 4,194,304 text characters. The shared inference
+queue defaults to 64 waiting jobs. A full queue returns HTTP 429 with `Retry-After: 1`.
+The worker prioritizes rerank requests and embeddings of up to eight inputs between
+forwards. Use `"truncate": false` on either endpoint to reject inputs exceeding the default
+runtime limits of 2,048 tokens per embedding and 512 tokens per query/document pair.
+
+For a Semantic OpenAI-compatible space, set the base URL to `http://127.0.0.1:8095/v1`
+and leave `input_type` unset so the server embeds the client-rendered text as given.
+Both embedding models use normalized vectors and cosine similarity.
+
+| Model | Dimensions | `query_template` | `document_template` |
+| --- | --- | --- | --- |
+| `arctic-embed-m-v2.0` | 768 or 256 | `query: {text}` | unset |
+| `gte-multilingual-base` | 128–768 | unset | unset |
+
+Clients without templates can send `"input_type": "query"` or `"input_type": "document"`
+to apply the corresponding model prefix. The models endpoint publishes the prefixes and
+dimension metadata.

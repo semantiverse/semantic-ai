@@ -161,11 +161,7 @@ enum ModelDimensions {
 async fn list_models(State(app): State<Arc<App>>) -> Json<ModelList> {
     Json(ModelList {
         object: "list",
-        data: app
-            .targets
-            .iter()
-            .map(|target| describe(target.spec))
-            .collect(),
+        data: app.targets.iter().map(|target| describe(target)).collect(),
     })
 }
 
@@ -180,10 +176,11 @@ async fn get_model(
         .iter()
         .find(|target| target.spec.id == id)
         .ok_or_else(|| ApiError::model_not_found(Some(&id)))?;
-    Ok(Json(describe(target.spec)))
+    Ok(Json(describe(target)))
 }
 
-fn describe(spec: &ModelSpec) -> ModelDescriptor {
+fn describe(target: &Target) -> ModelDescriptor {
+    let spec = target.spec;
     ModelDescriptor {
         id: spec.id,
         object: "model",
@@ -196,7 +193,7 @@ fn describe(spec: &ModelSpec) -> ModelDescriptor {
             MrlDims::List(dims) => ModelDimensions::List(dims),
             MrlDims::Range { min, max } => ModelDimensions::Range { min, max },
         },
-        max_tokens: spec.max_tokens,
+        max_tokens: target.tokenizer.max_tokens(),
         query_prefix: spec.prompts.query,
         document_prefix: spec.prompts.document,
         normalized: spec.normalized,

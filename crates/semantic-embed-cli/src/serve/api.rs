@@ -9,7 +9,7 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use semantic_embed_local::{
-    EmbedError, Encoded, InputType, ModelKind, TruncationPolicy, encode_base64_f32,
+    EmbedError, Encoded, InputType, ModelKind, Ranked, TruncationPolicy, encode_base64_f32,
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::Value;
@@ -553,27 +553,23 @@ pub(super) async fn rerank(
             .into_iter()
             .enumerate()
             .map(|(index, output)| {
-                let Output::Score(score) = output else {
-                    unreachable!("rerank jobs return scores");
+                let Output::Logit(logit) = output else {
+                    unreachable!("rerank jobs return logits");
                 };
-                (index, score)
+                Ranked::from_logit(index, logit)
             })
             .collect();
-        scored.sort_unstable_by(|(a_index, a_score), (b_index, b_score)| {
-            b_score
-                .total_cmp(a_score)
-                .then_with(|| a_index.cmp(b_index))
-        });
+        scored.sort_unstable_by(Ranked::cmp_rank);
         let results = scored
             .into_iter()
             .take(top_n)
-            .map(|(index, relevance_score)| {
+            .map(|Ranked { index, score, .. }| {
                 let document = documents.as_ref().map(|documents| DocumentText {
                     text: &documents[index],
                 });
                 RankedDocument {
                     index,
-                    relevance_score,
+                    relevance_score: score,
                     document,
                 }
             })

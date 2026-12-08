@@ -39,26 +39,34 @@ impl Attention {
         score_budget: usize,
     ) -> Result<Tensor, Error> {
         let (batch, len, hidden) = x.dims3()?;
-        // Split the packed projection into dense [batch, head, token, channel] tensors.
-        let packed =
-            super::project(&self.qkv, x)?.reshape((batch, len, 3, self.heads, self.head_dim))?;
-        let split = |part| {
-            packed
-                .narrow(2, part, 1)?
-                .squeeze(2)?
-                .transpose(1, 2)?
-                .contiguous()
-        };
-        let q = rope.apply(&split(0)?)?;
-        let k = rope.apply(&split(1)?)?.transpose(2, 3)?;
-        let v = split(2)?;
-        drop(packed);
+        let (q, k, v) = project_qkv(&self.qkv, x, self.heads, self.head_dim)?;
+        let q = rope.apply(&q)?;
+        let k = rope.apply(&k)?.transpose(2, 3)?;
         let context = attend(&q, &k, &v, mask, score_budget)?;
         super::project(
             &self.output,
             &context.transpose(1, 2)?.reshape((batch, len, hidden))?,
         )
     }
+}
+
+// Split the packed projection into dense [batch, head, token, channel] tensors.
+pub(super) fn project_qkv(
+    qkv: &Linear,
+    x: &Tensor,
+    heads: usize,
+    head_dim: usize,
+) -> Result<(Tensor, Tensor, Tensor), Error> {
+    let (batch, len, _) = x.dims3()?;
+    let packed = super::project(qkv, x)?.reshape((batch, len, 3, heads, head_dim))?;
+    let split = |part| {
+        packed
+            .narrow(2, part, 1)?
+            .squeeze(2)?
+            .transpose(1, 2)?
+            .contiguous()
+    };
+    Ok((split(0)?, split(1)?, split(2)?))
 }
 
 pub(super) fn attend(

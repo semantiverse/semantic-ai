@@ -35,6 +35,7 @@ pub struct TinyGte {
     pub inter: usize,
     pub vocab: usize,
     pub head: TinyHead,
+    pub classifier_bias_offset: f32,
     pub prefix_new: bool,
     pub rope: TinyRope,
 }
@@ -48,6 +49,7 @@ impl Default for TinyGte {
             inter: 64,
             vocab: 300,
             head: TinyHead::Embed,
+            classifier_bias_offset: 0.0,
             prefix_new: false,
             rope: TinyRope::Plain,
         }
@@ -191,7 +193,12 @@ fn weights(tiny: TinyGte) -> Result<HashMap<String, Tensor>, candle_core::Error>
         )?;
         add(format!("{prefix}pooler.dense.bias"), &[hidden], 0.0, f32)?;
         add("classifier.weight".into(), &[1, hidden], 0.0, f32)?;
-        add("classifier.bias".into(), &[1], 0.0, f32)?;
+        add(
+            "classifier.bias".into(),
+            &[1],
+            tiny.classifier_bias_offset,
+            f32,
+        )?;
     }
     Ok(tensors)
 }

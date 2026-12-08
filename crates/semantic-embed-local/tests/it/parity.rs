@@ -1,6 +1,6 @@
 use semantic_embed_local::{
-    CrossEncoder, DEFAULT_EMBEDDER, DEFAULT_RERANKER, EmbedOptions, InputType, LoadOptions,
-    RerankOptions, TextEmbedder,
+    CrossEncoder, DEFAULT_EMBEDDER, EmbedOptions, InputType, LoadOptions, RerankOptions,
+    TextEmbedder,
 };
 use serde::Deserialize;
 
@@ -100,7 +100,7 @@ struct RerankFixture {
 #[ignore = "downloads the pinned gte-multilingual-reranker-base model"]
 fn parity_reranker() {
     verify_reranker(
-        DEFAULT_RERANKER,
+        "gte-multilingual-reranker-base",
         include_str!("../data/parity/gte-multilingual-reranker-base.json"),
     );
 }
@@ -122,7 +122,7 @@ fn verify_reranker(id: &str, fixture: &str) {
         .rerank(&expected.query, &docs, &RerankOptions::default())
         .unwrap();
     let mut order: Vec<_> = (0..docs.len()).collect();
-    order.sort_by(|&a, &b| expected.scores[b].total_cmp(&expected.scores[a]));
+    order.sort_by(|&a, &b| expected.logits[b].total_cmp(&expected.logits[a]));
     assert_eq!(
         actual.results.iter().map(|r| r.index).collect::<Vec<_>>(),
         order

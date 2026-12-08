@@ -20,7 +20,7 @@ pub(super) enum Operation {
 
 pub(super) enum Output {
     Vector(Vec<f32>),
-    Score(f32),
+    Logit(f32),
 }
 
 pub(super) enum Reply {
@@ -306,9 +306,9 @@ impl Backend for Local {
                 .map(Output::Vector)
                 .collect()),
             (Model::Reranker(model), Operation::Rerank) => Ok(model
-                .score_encoded(inputs)?
+                .logits_encoded(inputs)?
                 .into_iter()
-                .map(Output::Score)
+                .map(Output::Logit)
                 .collect()),
             _ => Err(EmbedError::Inference("job/model kind mismatch".into())),
         }

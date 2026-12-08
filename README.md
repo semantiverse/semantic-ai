@@ -342,8 +342,9 @@ loaders), other upscale nodes (use `UpscaleModelLoader` + `ImageUpscaleWithModel
 
 [`semantic-embed-cli`](crates/semantic-embed-cli) runs the pinned multilingual models in
 [`semantic-embed-local`](crates/semantic-embed-local) on Candle. The defaults are
-`arctic-embed-m-v2.0` for embeddings and `gte-multilingual-reranker-base` for reranking.
-Select `multilingual-e5-small` and `mmarco-mMiniLMv2-L12-H384` for the fast CPU tier.
+`arctic-embed-m-v2.0` for embeddings and `mmarco-mMiniLMv2-L12-H384` for reranking.
+Choose `multilingual-e5-small` for faster CPU embedding or
+`gte-multilingual-reranker-base` when reranking quality takes priority over latency.
 See the [registry model table](crates/semantic-embed-core/README.md) for licenses,
 prompts, and context limits.
 
@@ -362,7 +363,7 @@ se serve --embedder multilingual-e5-small --reranker mmarco-mMiniLMv2-L12-H384
 ```
 
 `embed` writes one JSONL record per input with its index, token count, truncation flag, and
-vector. `rerank` writes a JSON array in descending score order. Both read one input per
+vector. `rerank` writes a JSON array in descending logit order. Both read one input per
 stdin line when given no positional texts. Global options include `--threads` (defaults to
 physical cores capped by available parallelism), `--model-dir DIR` (reads `DIR/<model-id>`), and
 `--device cpu|cuda[:index]|metal` (GPU backends need their respective build feature).
@@ -379,6 +380,13 @@ curl -sS http://127.0.0.1:8095/v1/rerank \
   -H 'Content-Type: application/json' \
   -d '{"query":"example","documents":["one","two"],"top_n":1,"return_documents":true}'
 ```
+
+The rerank endpoint orders results by descending logit and breaks logit ties
+by input index. It returns sigmoid scores as `relevance_score`. The pinned
+mMARCO checkpoint specifies identity as its native activation. This API applies
+sigmoid to map logits to the (0, 1) range, with floating-point rounding possible
+at either endpoint. Compare scores only within the same reranker and tune
+thresholds separately for each model.
 
 The server resolves configured checkpoints and loads their tokenizers at startup. Without
 `--preload`, the first request per model pays the weight-loading cost. Supply `--embedder`
@@ -408,7 +416,8 @@ All embedding models use normalized vectors and cosine similarity.
 
 Clients without templates can send `"input_type": "query"` or `"input_type": "document"`
 to apply the corresponding model prefix. The models endpoint publishes the prefixes and
-dimension metadata.
+dimension metadata. Its `max_tokens` field reports the limit enforced by the server.
+For Semantic CPU reranking, start with 10–20 candidates using the default mMARCO model.
 
 For LangChain `OpenAIEmbeddings`, set `check_embedding_ctx_length=False` to send text.
 The endpoint rejects token ID arrays with HTTP 400.

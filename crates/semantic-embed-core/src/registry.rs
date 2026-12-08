@@ -3,7 +3,7 @@
 use crate::EmbedError;
 
 pub const DEFAULT_EMBEDDER: &str = "arctic-embed-m-v2.0";
-pub const DEFAULT_RERANKER: &str = "gte-multilingual-reranker-base";
+pub const DEFAULT_RERANKER: &str = "mmarco-mMiniLMv2-L12-H384";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ModelKind {
@@ -154,7 +154,7 @@ static MODELS: &[ModelSpec] = &[
         multilingual: true,
     },
     ModelSpec {
-        id: DEFAULT_RERANKER,
+        id: "gte-multilingual-reranker-base",
         kind: ModelKind::Reranker,
         architecture: Architecture::Gte,
         repo: "Alibaba-NLP/gte-multilingual-reranker-base",
@@ -193,7 +193,7 @@ static MODELS: &[ModelSpec] = &[
         multilingual: true,
     },
     ModelSpec {
-        id: "mmarco-mMiniLMv2-L12-H384",
+        id: DEFAULT_RERANKER,
         kind: ModelKind::Reranker,
         architecture: Architecture::Bert,
         repo: "cross-encoder/mmarco-mMiniLMv2-L12-H384-v1",
@@ -240,10 +240,10 @@ mod tests {
             ("gte-multilingual-base", Some(257), Some(257)),
             ("gte-multilingual-base", Some(768), Some(768)),
             ("gte-multilingual-base", Some(769), None),
-            (DEFAULT_RERANKER, None, None),
+            ("gte-multilingual-reranker-base", None, None),
             ("multilingual-e5-small", None, Some(384)),
             ("multilingual-e5-small", Some(256), None),
-            ("mmarco-mMiniLMv2-L12-H384", None, None),
+            (DEFAULT_RERANKER, None, None),
         ] {
             let model = find(id).unwrap();
             assert_eq!(

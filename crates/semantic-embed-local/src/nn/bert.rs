@@ -4,7 +4,10 @@ use candle_core::{DType, Device, Error, Tensor, safetensors::MmapedSafetensors};
 use candle_nn::{LayerNorm, Linear, Module, VarBuilder, layer_norm, linear};
 use semantic_embed_core::config::bert::{BertConfig, PositionIds};
 
-use super::{attention::attend, project};
+use super::{
+    attention::{attend, project_qkv},
+    project,
+};
 
 const WORD_WEIGHTS: &str = "embeddings.word_embeddings.weight";
 
@@ -104,6 +107,8 @@ impl BertEncoder {
         let positions = if let (Some(pad), Some(keep)) = (self.position_padding, keep.as_ref()) {
             // With right padding, cumsum(keep) at each live token equals its
             // one-based index. Padding positions all use the padding index.
+            // This mask follows the encoded lengths. HF XLM-R instead uses
+            // input_ids != padding_idx, which differs for a literal <pad> in the text.
             let live = position_ids.broadcast_as((batch, len))?;
             let padding = Tensor::new(pad, ids.device())?.broadcast_as((batch, len))?;
             let indices = keep.where_cond(&live, &padding)?;
@@ -192,18 +197,8 @@ impl Layer {
         score_budget: usize,
     ) -> Result<Tensor, Error> {
         let (batch, len, hidden) = x.dims3()?;
-        let packed = project(&self.qkv, x)?.reshape((batch, len, 3, self.heads, self.head_dim))?;
-        let split = |part| {
-            packed
-                .narrow(2, part, 1)?
-                .squeeze(2)?
-                .transpose(1, 2)?
-                .contiguous()
-        };
-        let q = split(0)?;
-        let k = split(1)?.transpose(2, 3)?;
-        let v = split(2)?;
-        drop(packed);
+        let (q, k, v) = project_qkv(&self.qkv, x, self.heads, self.head_dim)?;
+        let k = k.transpose(2, 3)?;
         let context = attend(&q, &k, &v, mask, score_budget)?;
         let context = context.transpose(1, 2)?.reshape((batch, len, hidden))?;
         let x = self

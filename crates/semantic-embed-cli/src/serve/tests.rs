@@ -18,7 +18,7 @@ use tokio::sync::oneshot;
 use tower::ServiceExt;
 use worker::{Backend, Operation, Output};
 
-use super::*;
+use super::{models::Model, *};
 use serde_json::{Value, json};
 
 const TIMEOUT: Duration = Duration::from_secs(10);
@@ -68,6 +68,7 @@ pub(super) fn checkpoints() -> (tempfile::TempDir, Vec<Arc<Target>>) {
                 &dir.path().join(spec.id),
                 TinyGte {
                     head,
+                    classifier_bias_offset: 24.0,
                     ..TinyGte::default()
                 },
             )
@@ -299,12 +300,17 @@ async fn rerank_sorts_all_scores_and_top_n_keeps_usage_and_original_documents() 
     let top_two = top["results"].as_array().unwrap();
     assert_eq!(all.len(), documents.len());
     assert_eq!(top_two.len(), 2);
-    for pair in all.windows(2) {
-        let score = |item: &Value| item["relevance_score"].as_f64().unwrap();
-        assert!(score(&pair[0]) >= score(&pair[1]));
-        if score(&pair[0]) == score(&pair[1]) {
-            assert!(pair[0]["index"].as_u64() < pair[1]["index"].as_u64());
-        }
+    let Model::Reranker(model) = fixture.targets[1].load().unwrap() else {
+        panic!("expected reranker");
+    };
+    let logits = model.logits_encoded(&encoded).unwrap();
+    let mut order: Vec<_> = (0..documents.len()).collect();
+    order.sort_by(|&a, &b| logits[b].total_cmp(&logits[a]));
+    // Large logits round to the same exposed score, but still order the documents.
+    assert_ne!(order, (0..documents.len()).collect::<Vec<_>>());
+    for (item, index) in all.iter().zip(order) {
+        assert_eq!(item["relevance_score"], 1.0);
+        assert_eq!(item["index"], index);
     }
     for (actual, expected) in top_two.iter().zip(all) {
         let index = expected["index"].as_u64().unwrap() as usize;
@@ -441,6 +447,15 @@ async fn model_discovery_checks_auth_and_describes_served_models() {
     let embed = data.iter().find(|item| item["id"] == EMBED.id).unwrap();
     assert_eq!(embed["query_prefix"], EMBED.prompts.query.unwrap());
     assert_eq!(embed["mrl_dims"], json!([8]));
+    for (description, target) in response["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .zip(&fixture.targets)
+    {
+        assert_eq!(description["max_tokens"], target.tokenizer.max_tokens());
+    }
+
     let (status, _, member) = send(router, "/v1/models/tiny-embed", None, auth).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(&member, embed);

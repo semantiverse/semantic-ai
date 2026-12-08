@@ -1,4 +1,4 @@
-use std::borrow::Borrow;
+use std::{borrow::Borrow, cmp::Ordering};
 
 use crate::{
     EmbedError, Encoded, LoadOptions, ModelFiles, ModelKind, ModelSpec, TextTokenizer,
@@ -25,14 +25,34 @@ impl Default for RerankOptions {
 #[derive(Clone, Debug)]
 pub struct Ranked {
     pub index: usize,
-    /// Sigmoid of the classifier logit.
+    /// Model-specific sigmoid of the classifier logit.
     pub score: f32,
     pub logit: f32,
 }
 
+impl Ranked {
+    /// Converts a classifier logit to a ranked result with its sigmoid score.
+    pub fn from_logit(index: usize, logit: f32) -> Self {
+        Self {
+            index,
+            score: sigmoid(logit),
+            logit,
+        }
+    }
+
+    /// Orders results by descending logit, then by ascending input index.
+    pub fn cmp_rank(&self, other: &Self) -> Ordering {
+        // Sigmoid can round distinct logits to the same score.
+        other
+            .logit
+            .total_cmp(&self.logit)
+            .then_with(|| self.index.cmp(&other.index))
+    }
+}
+
 #[derive(Debug)]
 pub struct Reranking {
-    /// Sorted by descending score, with ties broken by ascending input index.
+    /// Sorted by descending logit, with ties broken by ascending input index.
     pub results: Vec<Ranked>,
     /// Total tokens across all pairs after truncation, including special tokens.
     pub tokens: usize,
@@ -80,6 +100,12 @@ impl CrossEncoder {
         Ok(self.logits_batch(batch)?.into_iter().map(sigmoid).collect())
     }
 
+    /// Runs one caller-planned batch, returning raw logits in the supplied order.
+    /// Use this model's pair tokenizer and batch limits. Empty batches return empty.
+    pub fn logits_encoded(&self, batch: &[Encoded]) -> Result<Vec<f32>, EmbedError> {
+        self.logits_batch(batch)
+    }
+
     pub fn rerank(
         &self,
         query: &str,
@@ -100,18 +126,10 @@ impl CrossEncoder {
                 indices
                     .into_iter()
                     .zip(logits)
-                    .map(|(index, logit)| Ranked {
-                        index,
-                        score: sigmoid(logit),
-                        logit,
-                    }),
+                    .map(|(index, logit)| Ranked::from_logit(index, logit)),
             );
         }
-        results.sort_unstable_by(|a, b| {
-            b.score
-                .total_cmp(&a.score)
-                .then_with(|| a.index.cmp(&b.index))
-        });
+        results.sort_unstable_by(Ranked::cmp_rank);
         if let Some(top_n) = options.top_n {
             results.truncate(top_n);
         }

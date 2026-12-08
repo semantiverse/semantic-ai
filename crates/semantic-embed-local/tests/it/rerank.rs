@@ -43,7 +43,7 @@ fn check_reranking_batches(spec: &'static ModelSpec, files: &ModelFiles) {
     assert_ne!(base.results[0].score, base.results[3].score);
 
     for pair in base.results.windows(2) {
-        assert!(pair[0].score >= pair[1].score);
+        assert!(pair[0].logit >= pair[1].logit);
     }
     for item in &base.results {
         close(&[item.score], &[1.0 / (1.0 + (-item.logit).exp())]);

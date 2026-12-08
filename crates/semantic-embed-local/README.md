@@ -39,19 +39,21 @@ fn search() -> Result<(), EmbedError> {
 ```
 
 Embedding results preserve input order. Reranking results contain candidate
-indices, sigmoid scores, and logits, ordered by descending score with ties
-broken by input index. Both APIs report token usage after truncation and the
-indices of truncated inputs. Use `TruncationPolicy::Error` to reject inputs
-that exceed the active context. `info()` reports the effective embedding
-limit, and `tokenizer()` can count tokens before truncation.
+indices, sigmoid scores, and logits, ordered by descending logit with ties
+broken by input index. Compare scores only within the same reranker and tune
+thresholds separately for each model. Both APIs report token usage after
+truncation and the indices of truncated inputs. Use `TruncationPolicy::Error`
+to reject inputs that exceed the active context. `info()` reports the effective
+embedding limit, and `tokenizer()` can count tokens before truncation.
 
 For services with their own scheduler, tokenize with the loaded model's
 `tokenizer()`, group items with `plan_batches`, and call `embed_encoded` or
-`score_encoded` once per planned batch. These methods return results in batch
-order. Embedding limits are in `info()`, and reranker limits are available
-through `batch_limits()`. Both default to a 4,096 padded-token budget, which
-can be set with `LoadOptions::max_batch_tokens`. A single input above that
-budget can run alone within the tokenizer's context limit.
+`logits_encoded` once per planned batch. These methods return results in batch
+order. Use `score_encoded` when you only need sigmoid scores. Embedding limits
+are in `info()`, and reranker limits are available through `batch_limits()`.
+Both default to a 4,096 padded-token budget, which can be set with
+`LoadOptions::max_batch_tokens`. A single input above that budget can run alone
+within the tokenizer's context limit.
 
 Inference is synchronous. In an async service, run calls on blocking threads
 behind a process-wide semaphore to serialize forwards across models. Candle
@@ -73,7 +75,8 @@ and [mMARCO model card](https://huggingface.co/cross-encoder/mmarco-mMiniLMv2-L1
 - `mmarco-mMiniLMv2-L12-H384` uses XLM-R positions with padding index 1 and
   classifies the first token with a dense layer, tanh, and a scalar projection.
   The pinned sentence-transformers config defaults to identity on the logit.
-  This crate applies sigmoid to expose scores through its reranking API.
+  This crate applies sigmoid to map logits to the (0, 1) range. Floating-point
+  scores can round to an endpoint.
 
 ## Semantic spaces
 
@@ -92,10 +95,12 @@ the space template. Use `info().max_batch_items` and
 `info().max_input_chars` for descriptor limits. The character limit is
 advisory. Report actual truncation from the results.
 
-Use `gte-multilingual-reranker-base` or the fast CPU tier's
-`mmarco-mMiniLMv2-L12-H384` to rerank retrieved text candidates.
-Pass the query and candidates directly, and map each result to its index and
-score for Semantic's reranker interface.
+Use `arctic-embed-m-v2.0` for the default embedding space or
+`multilingual-e5-small` for higher CPU throughput. For CPU reranking, start with
+10–20 candidates using the default `mmarco-mMiniLMv2-L12-H384`. Choose
+`gte-multilingual-reranker-base` when ranking quality takes priority over latency.
+Pass the query and candidates directly and preserve the returned order when
+mapping results to Semantic's indices and scores.
 
 ## Benchmarks
 

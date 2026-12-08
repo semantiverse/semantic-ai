@@ -65,7 +65,7 @@ enum Command {
     },
     /// Benchmark a cached model in release mode.
     Bench(bench::Args),
-    /// Serve the local HTTP API.
+    /// Serve the local HTTP API. With no model flags, serve Arctic and mMARCO MiniLM.
     Serve(serve::Args),
 }
 

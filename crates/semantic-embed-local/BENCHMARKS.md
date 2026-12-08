@@ -139,11 +139,8 @@ The CLI defaults to physical cores capped by
 `std::thread::available_parallelism()`. These measurements use one
 token budget and do not establish an optimum for batch limits.
 
-The four- and eight-worker runs encoded about 3.7–4.2 Arctic chunks/s
-at 256 tokens per chunk (roughly 940–1,080 tokens/s). Chunking and database
-writes add their own time. With the default GTE reranker, start with at
-most 10 candidates when the request has a several-second budget. The
-four- and eight-worker median was 2.51–2.83 s for 10 and 5.70–6.00 s for 20. For tighter budgets, reduce the candidate
-count or serve the first-stage ranking. Treat these figures as shared-VM
-planning numbers. Measure on the target laptop before setting a latency
-budget.
+Start with 10–20 candidates for CPU reranking with the default mMARCO
+model. In the same-session comparison it took 1.04 s for 10 and 2.13 s
+for 20 at the median. GTE is the higher-quality option when the latency
+budget allows it. Treat the results as shared-VM planning numbers and
+measure on the target hardware.

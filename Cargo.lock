@@ -6245,6 +6245,7 @@ dependencies = [
  "axum",
  "base64 0.22.1",
  "clap",
+ "mime",
  "num_cpus",
  "semantic-embed-local",
  "serde",

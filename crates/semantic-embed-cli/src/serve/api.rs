@@ -1,26 +1,36 @@
 use std::sync::Arc;
 
 use axum::{
-    Json,
-    extract::{State, rejection::JsonRejection},
-    http::{StatusCode, header},
+    Extension, Json,
+    body::Bytes,
+    extract::{Request, State, rejection::BytesRejection},
+    http::{HeaderMap, StatusCode, header},
+    middleware::Next,
     response::{IntoResponse, Response},
 };
 use semantic_embed_local::{
     EmbedError, Encoded, InputType, ModelKind, TruncationPolicy, encode_base64_f32,
 };
-use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde_json::Value;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use super::{
     App,
     models::Target,
-    worker::{Job, Operation, Output, Reply, SubmitError},
+    worker::{Failure, Job, Operation, Output, Queue, Reply, SubmitError},
 };
 
 #[derive(Debug)]
 pub(super) struct ApiError {
     status: StatusCode,
+    error: ErrorBody,
+}
+
+#[derive(Debug, Serialize)]
+struct ErrorBody {
+    #[serde(rename = "type")]
+    kind: &'static str,
     message: String,
     param: Option<&'static str>,
     code: Option<&'static str>,
@@ -28,23 +38,30 @@ pub(super) struct ApiError {
 
 impl ApiError {
     pub fn new(status: StatusCode, message: impl Into<String>) -> Self {
+        let kind = match status.as_u16() {
+            429 => "requests",
+            500.. => "server_error",
+            _ => "invalid_request_error",
+        };
         Self {
             status,
-            message: message.into(),
-            param: None,
-            code: None,
+            error: ErrorBody {
+                kind,
+                message: message.into(),
+                param: None,
+                code: None,
+            },
         }
     }
 
     fn invalid(param: &'static str, message: impl Into<String>) -> Self {
-        Self {
-            param: Some(param),
-            ..Self::new(StatusCode::BAD_REQUEST, message)
-        }
+        let mut error = Self::new(StatusCode::BAD_REQUEST, message);
+        error.error.param = Some(param);
+        error
     }
 
     pub fn code(mut self, code: &'static str) -> Self {
-        self.code = Some(code);
+        self.error.code = Some(code);
         self
     }
 
@@ -53,10 +70,9 @@ impl ApiError {
             Some(id) => format!("Model {id:?} is unavailable for this endpoint"),
             None => "No model is configured for this endpoint".into(),
         };
-        Self {
-            param: Some("model"),
-            ..Self::new(StatusCode::NOT_FOUND, message).code("model_not_found")
-        }
+        let mut error = Self::new(StatusCode::NOT_FOUND, message).code("model_not_found");
+        error.error.param = Some("model");
+        error
     }
 
     fn internal(error: impl std::fmt::Display) -> Self {
@@ -67,18 +83,11 @@ impl ApiError {
 
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
-        let kind = match self.status.as_u16() {
-            429 => "requests",
-            500.. => "server_error",
-            _ => "invalid_request_error",
-        };
-        let body = json!({"error": {
-            "message": self.message,
-            "type": kind,
-            "param": self.param,
-            "code": self.code,
-        }});
-        let mut response = (self.status, Json(body)).into_response();
+        #[derive(Serialize)]
+        struct Envelope {
+            error: ErrorBody,
+        }
+        let mut response = (self.status, Json(Envelope { error: self.error })).into_response();
         if self.status == StatusCode::TOO_MANY_REQUESTS {
             response
                 .headers_mut()
@@ -88,8 +97,71 @@ impl IntoResponse for ApiError {
     }
 }
 
-fn body<T>(value: Result<Json<T>, JsonRejection>) -> Result<T, ApiError> {
-    value.map(|Json(request)| request).map_err(|error| {
+impl From<SubmitError> for ApiError {
+    fn from(error: SubmitError) -> Self {
+        match error {
+            SubmitError::Full => {
+                Self::new(StatusCode::TOO_MANY_REQUESTS, "Inference queue is full")
+                    .code("rate_limit_exceeded")
+            }
+            SubmitError::Closed => {
+                Self::new(StatusCode::SERVICE_UNAVAILABLE, "Inference worker stopped")
+            }
+        }
+    }
+}
+
+#[derive(Clone)]
+pub(super) struct AdmissionState {
+    queue: Arc<Queue>,
+    permits: Arc<Semaphore>,
+}
+
+impl AdmissionState {
+    pub fn new(queue: Arc<Queue>, blocking_threads: usize) -> Self {
+        Self {
+            permits: Arc::new(Semaphore::new(queue.capacity() + blocking_threads)),
+            queue,
+        }
+    }
+}
+
+#[derive(Clone)]
+pub(super) struct Admission(Arc<OwnedSemaphorePermit>);
+
+pub(super) async fn admit(
+    State(state): State<AdmissionState>,
+    mut request: Request,
+    next: Next,
+) -> Result<Response, ApiError> {
+    state.queue.check_available()?;
+    let permit = state
+        .permits
+        .try_acquire_owned()
+        .map_err(SubmitError::from)?;
+    let admission = Admission(Arc::new(permit));
+    request.extensions_mut().insert(admission.clone());
+    let response = next.run(request).await;
+    drop(admission);
+    Ok(response)
+}
+
+fn body(headers: &HeaderMap, value: Result<Bytes, BytesRejection>) -> Result<Bytes, ApiError> {
+    let is_json = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.parse::<mime::Mime>().ok())
+        .is_some_and(|mime| {
+            mime.type_() == mime::APPLICATION
+                && (mime.subtype() == mime::JSON || mime.suffix() == Some(mime::JSON))
+        });
+    if !is_json {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "Expected a JSON request body",
+        ));
+    }
+    value.map_err(|error| {
         let status = match error.status() {
             StatusCode::PAYLOAD_TOO_LARGE => StatusCode::PAYLOAD_TOO_LARGE,
             _ => StatusCode::BAD_REQUEST,
@@ -98,16 +170,35 @@ fn body<T>(value: Result<Json<T>, JsonRejection>) -> Result<T, ApiError> {
     })
 }
 
+fn parse<T: DeserializeOwned>(body: &Bytes) -> Result<T, ApiError> {
+    Json::from_bytes(body)
+        .map(|Json(request)| request)
+        .map_err(|error| ApiError::new(StatusCode::BAD_REQUEST, error.body_text()))
+}
+
+async fn blocking<T: Send + 'static>(
+    admission: &Admission,
+    task: impl FnOnce() -> Result<T, ApiError> + Send + 'static,
+) -> Result<T, ApiError> {
+    let admission = admission.clone();
+    tokio::task::spawn_blocking(move || {
+        // A dropped request may leave a running blocking task holding body or output memory.
+        let result = task();
+        drop(admission.0);
+        result
+    })
+    .await
+    .map_err(ApiError::internal)?
+}
+
 #[derive(Deserialize)]
 pub(super) struct EmbedRequest {
     model: Option<String>,
     input: Value,
     dimensions: Option<Value>,
-    #[serde(default)]
-    encoding_format: EncodingFormat,
+    encoding_format: Option<EncodingFormat>,
     input_type: Option<Role>,
-    #[serde(default = "yes")]
-    truncate: bool,
+    truncate: Option<bool>,
 }
 
 #[derive(Default, Deserialize)]
@@ -121,6 +212,7 @@ enum EncodingFormat {
 #[derive(Deserialize)]
 #[serde(rename_all = "lowercase")]
 enum Role {
+    Raw,
     Query,
     Document,
 }
@@ -131,10 +223,8 @@ pub(super) struct RerankRequest {
     query: String,
     documents: Vec<Document>,
     top_n: Option<usize>,
-    #[serde(default)]
-    return_documents: bool,
-    #[serde(default = "yes")]
-    truncate: bool,
+    return_documents: Option<bool>,
+    truncate: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -152,12 +242,8 @@ impl Document {
     }
 }
 
-fn yes() -> bool {
-    true
-}
-
-fn truncation(enabled: bool) -> TruncationPolicy {
-    if enabled {
+fn truncation(enabled: Option<bool>) -> TruncationPolicy {
+    if enabled.unwrap_or(true) {
         TruncationPolicy::Truncate
     } else {
         TruncationPolicy::Error
@@ -248,26 +334,13 @@ impl Usage {
     }
 }
 
-/// Run CPU-side tokenization off the async executor. No inference slot is held
-/// while validating the request.
-async fn tokenize(
-    target: &Arc<Target>,
-    param: &'static str,
-    encode: impl FnOnce(&semantic_embed_local::TextTokenizer) -> Result<Vec<Encoded>, EmbedError>
-    + Send
-    + 'static,
-) -> Result<Vec<Encoded>, ApiError> {
-    target.prepare().await.map_err(ApiError::internal)?;
-    let target = target.clone();
-    tokio::task::spawn_blocking(move || encode(target.tokenizer()))
-        .await
-        .map_err(ApiError::internal)?
-        .map_err(|error| match error {
-            EmbedError::InvalidInput(_) | EmbedError::Tokenizer(_) => {
-                ApiError::invalid(param, error.to_string())
-            }
-            _ => ApiError::internal(error),
-        })
+fn tokenization_error(param: &'static str, error: EmbedError) -> ApiError {
+    match error {
+        EmbedError::InvalidInput(_) | EmbedError::Tokenizer(_) => {
+            ApiError::invalid(param, error.to_string())
+        }
+        _ => ApiError::internal(error),
+    }
 }
 
 async fn submit(
@@ -275,137 +348,229 @@ async fn submit(
     target: Arc<Target>,
     operation: Operation,
     inputs: Vec<Encoded>,
+    param: &'static str,
 ) -> Result<Vec<Output>, ApiError> {
     let (job, response) = Job::new(target, operation, inputs);
-    app.queue.try_submit(job).map_err(|error| match error {
-        SubmitError::Full => {
-            ApiError::new(StatusCode::TOO_MANY_REQUESTS, "Inference queue is full")
-                .code("rate_limit_exceeded")
-        }
-        SubmitError::Closed => ApiError::internal("inference worker stopped"),
-    })?;
-    match response.await.map_err(ApiError::internal)? {
-        Reply::Complete(outputs) => Ok(outputs),
-        Reply::Failed => Err(ApiError::new(
+    app.queue.try_submit(job)?;
+    match response.await {
+        Ok(Reply::Complete(outputs)) => Ok(outputs),
+        Ok(Reply::Failed(Failure::Input(message))) => Err(ApiError::invalid(param, message)),
+        Ok(Reply::Failed(Failure::Internal)) => Err(ApiError::new(
             StatusCode::INTERNAL_SERVER_ERROR,
             "Model service failed",
         )),
+        Err(_) => Err(SubmitError::Closed.into()),
     }
+}
+
+#[derive(Serialize)]
+struct Embeddings {
+    object: &'static str,
+    model: &'static str,
+    data: Vec<Embedding>,
+    usage: Usage,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    truncated: Vec<usize>,
+}
+
+#[derive(Serialize)]
+struct Embedding {
+    object: &'static str,
+    index: usize,
+    embedding: Vector,
+}
+
+#[derive(Serialize)]
+#[serde(untagged)]
+enum Vector {
+    Float(Vec<f32>),
+    Base64(String),
 }
 
 pub(super) async fn embed(
     State(app): State<Arc<App>>,
-    request: Result<Json<EmbedRequest>, JsonRejection>,
-) -> Result<Json<Value>, ApiError> {
-    let request = body(request)?;
-    let texts = embedding_inputs(request.input, app.max_inputs)?;
-    validate_limits(&app, &texts, "", "input")?;
-    let target = app.target(request.model.as_deref(), ModelKind::Embedder)?;
-    let dims = request
-        .dimensions
-        .map(|value| {
-            value
-                .as_u64()
-                .and_then(|dims| u32::try_from(dims).ok())
-                .ok_or_else(|| ApiError::invalid("dimensions", "Expected a positive integer"))
-        })
-        .transpose()?;
-    let dims = target
-        .spec
-        .validate_dims(dims)
-        .map_err(|error| ApiError::invalid("dimensions", error.to_string()))?;
-    let role = match request.input_type {
-        None => InputType::Raw,
-        Some(Role::Query) => InputType::Query,
-        Some(Role::Document) => InputType::Document,
-    };
-    let inputs = tokenize(&target, "input", move |tokenizer| {
-        let refs: Vec<_> = texts.iter().map(String::as_str).collect();
-        tokenizer.encode(&refs, role, truncation(request.truncate))
+    Extension(admission): Extension<Admission>,
+    headers: HeaderMap,
+    request: Result<Bytes, BytesRejection>,
+) -> Result<Response, ApiError> {
+    let bytes = body(&headers, request)?;
+    let (target, operation, inputs, format) = blocking(&admission, {
+        let app = app.clone();
+        move || {
+            let request: EmbedRequest = parse(&bytes)?;
+            let texts = embedding_inputs(request.input, app.max_inputs)?;
+            validate_limits(&app, &texts, "", "input")?;
+            let target = app.target(request.model.as_deref(), ModelKind::Embedder)?;
+            let dims = request
+                .dimensions
+                .map(|value| {
+                    value
+                        .as_u64()
+                        .and_then(|dims| u32::try_from(dims).ok())
+                        .ok_or_else(|| {
+                            ApiError::invalid("dimensions", "Expected a positive integer")
+                        })
+                })
+                .transpose()?;
+            let dims = target
+                .spec
+                .validate_dims(dims)
+                .map_err(|error| ApiError::invalid("dimensions", error.to_string()))?;
+            let role = match request.input_type {
+                None | Some(Role::Raw) => InputType::Raw,
+                Some(Role::Query) => InputType::Query,
+                Some(Role::Document) => InputType::Document,
+            };
+            app.queue.check_available()?;
+            let refs: Vec<_> = texts.iter().map(String::as_str).collect();
+            let inputs = target
+                .tokenizer
+                .encode(&refs, role, truncation(request.truncate))
+                .map_err(|error| tokenization_error("input", error))?;
+            Ok((
+                target,
+                Operation::Embed { role, dims },
+                inputs,
+                request.encoding_format.unwrap_or_default(),
+            ))
+        }
     })
     .await?;
     let usage = Usage::from_encoded(&inputs);
-    let truncated: Vec<_> = inputs
+    let truncated = inputs
         .iter()
         .enumerate()
         .filter_map(|(index, input)| input.truncated.then_some(index))
         .collect();
-    let id = target.spec.id;
-    let outputs = submit(&app, target, Operation::Embed { role, dims }, inputs).await?;
-    let data: Vec<_> = outputs
-        .into_iter()
-        .enumerate()
-        .map(|(index, output)| {
-            let Output::Vector(vector) = output else {
-                unreachable!("embedding jobs return vectors");
-            };
-            let embedding = match request.encoding_format {
-                EncodingFormat::Float => json!(vector),
-                EncodingFormat::Base64 => json!(encode_base64_f32(&vector)),
-            };
-            json!({"object": "embedding", "index": index, "embedding": embedding})
+    let model = target.spec.id;
+    let outputs = submit(&app, target, operation, inputs, "input").await?;
+    blocking(&admission, move || {
+        let data = outputs
+            .into_iter()
+            .enumerate()
+            .map(|(index, output)| {
+                let Output::Vector(vector) = output else {
+                    unreachable!("embedding jobs return vectors");
+                };
+                let embedding = match format {
+                    EncodingFormat::Float => Vector::Float(vector),
+                    EncodingFormat::Base64 => Vector::Base64(encode_base64_f32(&vector)),
+                };
+                Embedding {
+                    object: "embedding",
+                    index,
+                    embedding,
+                }
+            })
+            .collect();
+        Ok(Json(Embeddings {
+            object: "list",
+            model,
+            data,
+            usage,
+            truncated,
         })
-        .collect();
-    let mut response = json!({"object": "list", "model": id, "data": data, "usage": usage});
-    if !truncated.is_empty() {
-        response["truncated"] = json!(truncated);
-    }
-    Ok(Json(response))
+        .into_response())
+    })
+    .await
+}
+
+#[derive(Serialize)]
+struct Reranking<'a> {
+    model: &'static str,
+    results: Vec<RankedDocument<'a>>,
+    usage: Usage,
+}
+
+#[derive(Serialize)]
+struct RankedDocument<'a> {
+    index: usize,
+    relevance_score: f32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    document: Option<DocumentText<'a>>,
+}
+
+#[derive(Serialize)]
+struct DocumentText<'a> {
+    text: &'a str,
 }
 
 pub(super) async fn rerank(
     State(app): State<Arc<App>>,
-    request: Result<Json<RerankRequest>, JsonRejection>,
-) -> Result<Json<Value>, ApiError> {
-    let request = body(request)?;
-    let documents: Arc<Vec<_>> = Arc::new(
-        request
-            .documents
-            .into_iter()
-            .map(Document::into_text)
-            .collect(),
-    );
-    validate_limits(&app, &documents, &request.query, "documents")?;
-    let target = app.target(request.model.as_deref(), ModelKind::Reranker)?;
-    let inputs = tokenize(&target, "documents", {
-        let documents = documents.clone();
-        move |tokenizer| {
+    Extension(admission): Extension<Admission>,
+    headers: HeaderMap,
+    request: Result<Bytes, BytesRejection>,
+) -> Result<Response, ApiError> {
+    let bytes = body(&headers, request)?;
+    let (target, inputs, top_n, documents) = blocking(&admission, {
+        let app = app.clone();
+        move || {
+            let request: RerankRequest = parse(&bytes)?;
+            let documents: Vec<_> = request
+                .documents
+                .into_iter()
+                .map(Document::into_text)
+                .collect();
+            validate_limits(&app, &documents, &request.query, "documents")?;
+            let target = app.target(request.model.as_deref(), ModelKind::Reranker)?;
+            app.queue.check_available()?;
             let refs: Vec<_> = documents.iter().map(String::as_str).collect();
-            tokenizer.encode_pairs(&request.query, &refs, truncation(request.truncate))
+            let inputs = target
+                .tokenizer
+                .encode_pairs(&request.query, &refs, truncation(request.truncate))
+                .map_err(|error| tokenization_error("documents", error))?;
+            let documents = request
+                .return_documents
+                .unwrap_or_default()
+                .then_some(documents);
+            Ok((
+                target,
+                inputs,
+                request.top_n.unwrap_or(usize::MAX),
+                documents,
+            ))
         }
     })
     .await?;
-    let documents = request.return_documents.then_some(documents);
     let usage = Usage::from_encoded(&inputs);
-    let id = target.spec.id;
-    let outputs = submit(&app, target, Operation::Rerank, inputs).await?;
-    let mut scored: Vec<_> = outputs
-        .into_iter()
-        .enumerate()
-        .map(|(index, output)| {
-            let Output::Score(score) = output else {
-                unreachable!("rerank jobs return scores");
-            };
-            (index, score)
+    let model = target.spec.id;
+    let outputs = submit(&app, target, Operation::Rerank, inputs, "documents").await?;
+    blocking(&admission, move || {
+        let mut scored: Vec<_> = outputs
+            .into_iter()
+            .enumerate()
+            .map(|(index, output)| {
+                let Output::Score(score) = output else {
+                    unreachable!("rerank jobs return scores");
+                };
+                (index, score)
+            })
+            .collect();
+        scored.sort_unstable_by(|(a_index, a_score), (b_index, b_score)| {
+            b_score
+                .total_cmp(a_score)
+                .then_with(|| a_index.cmp(b_index))
+        });
+        let results = scored
+            .into_iter()
+            .take(top_n)
+            .map(|(index, relevance_score)| {
+                let document = documents.as_ref().map(|documents| DocumentText {
+                    text: &documents[index],
+                });
+                RankedDocument {
+                    index,
+                    relevance_score,
+                    document,
+                }
+            })
+            .collect();
+        Ok(Json(Reranking {
+            model,
+            results,
+            usage,
         })
-        .collect();
-    scored.sort_unstable_by(|(a_index, a_score), (b_index, b_score)| {
-        b_score
-            .total_cmp(a_score)
-            .then_with(|| a_index.cmp(b_index))
-    });
-    let results: Vec<_> = scored
-        .into_iter()
-        .take(request.top_n.unwrap_or(usize::MAX))
-        .map(|(index, score)| {
-            let mut item = json!({"index": index, "relevance_score": score});
-            if let Some(documents) = &documents {
-                item["document"] = json!({"text": documents[index]});
-            }
-            item
-        })
-        .collect();
-    Ok(Json(
-        json!({"model": id, "results": results, "usage": usage}),
-    ))
+        .into_response())
+    })
+    .await
 }

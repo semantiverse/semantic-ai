@@ -1,6 +1,6 @@
 use std::{sync::mpsc, time::Duration};
 
-use semantic_embed_local::{DEFAULT_EMBEDDER, LoadOptions, find};
+use super::super::tests::checkpoints;
 
 use super::*;
 
@@ -74,15 +74,12 @@ async fn vectors(response: oneshot::Receiver<Reply>) -> Vec<f32> {
 #[tokio::test]
 async fn bulk_coalesces_by_key_and_yields_to_interactive_between_forwards() {
     let queue = Queue::new(4);
-    let target = Arc::new(Target::new(
-        find(DEFAULT_EMBEDDER).unwrap(),
-        None,
-        &LoadOptions::default(),
-    ));
-    let (first, first_reply) = job(&target, 11..20, 768);
-    let (second, second_reply) = job(&target, 21..30, 768);
-    let (other_dims, other_reply) = job(&target, 31..40, 256);
-    let (cancelled, cancelled_reply) = job(&target, [50], 768);
+    let (_dir, targets) = checkpoints();
+    let target = &targets[0];
+    let (first, first_reply) = job(target, 11..20, 768);
+    let (second, second_reply) = job(target, 21..30, 768);
+    let (other_dims, other_reply) = job(target, 31..40, 256);
+    let (cancelled, cancelled_reply) = job(target, [50], 768);
     for pending in [first, second, other_dims, cancelled] {
         queue.try_submit(pending).unwrap();
     }
@@ -105,8 +102,10 @@ async fn bulk_coalesces_by_key_and_yields_to_interactive_between_forwards() {
         events.recv_timeout(TIMEOUT).unwrap(),
         (11..20).chain(21..28).collect::<Vec<_>>(),
     );
-    let (query, query_reply) = job(&target, [99], 768);
+    assert!(matches!(queue.check_available(), Ok(())));
+    let (query, query_reply) = job(target, [99], 768);
     queue.try_submit(query).unwrap();
+    assert!(matches!(queue.check_available(), Err(SubmitError::Full)));
     resume.send(()).unwrap();
     assert_eq!(events.recv_timeout(TIMEOUT).unwrap(), [99]);
 
@@ -130,4 +129,49 @@ async fn bulk_coalesces_by_key_and_yields_to_interactive_between_forwards() {
     );
     drop(queue);
     worker.join().unwrap();
+}
+
+struct FailFirst(bool);
+
+impl Backend for FailFirst {
+    fn limits(&mut self, _: &Target) -> Result<(usize, usize), EmbedError> {
+        Ok((8, 8))
+    }
+
+    fn forward(
+        &mut self,
+        _: &Target,
+        _: Operation,
+        inputs: &[Encoded],
+    ) -> Result<Vec<Output>, EmbedError> {
+        if std::mem::take(&mut self.0) {
+            return Err(EmbedError::Inference("failed forward".into()));
+        }
+        Ok(inputs
+            .iter()
+            .map(|input| Output::Vector(vec![input.ids[0] as f32]))
+            .collect())
+    }
+}
+
+#[tokio::test]
+async fn failed_forward_leaves_other_coalesced_jobs_running() {
+    let (_dir, targets) = checkpoints();
+    let (first, first_reply) = job(&targets[0], 11..20, 32);
+    let (second, second_reply) = job(&targets[0], 21..30, 32);
+    let mut backend = FailFirst(true);
+    let mut work = Work::new(vec![first, second], &mut backend).unwrap();
+    while !work.step(&mut backend) {}
+
+    assert!(matches!(
+        tokio::time::timeout(TIMEOUT, first_reply)
+            .await
+            .unwrap()
+            .unwrap(),
+        Reply::Failed(Failure::Internal)
+    ));
+    assert_eq!(
+        vectors(second_reply).await,
+        (21..30).map(|id| id as f32).collect::<Vec<_>>()
+    );
 }

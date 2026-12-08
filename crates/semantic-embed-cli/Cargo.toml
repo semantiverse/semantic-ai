@@ -21,6 +21,7 @@ metal = ["semantic-embed-local/metal"]
 anyhow = "1"
 axum = "0.8"
 clap = { version = "4.6", features = ["derive", "env"] }
+mime = "0.3"
 num_cpus = "1"
 semantic-embed-local = { path = "../semantic-embed-local", default-features = false }
 serde = { version = "1", features = ["derive"] }

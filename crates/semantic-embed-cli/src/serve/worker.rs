@@ -3,12 +3,12 @@ use std::{
     collections::{HashMap, HashSet, VecDeque, hash_map::Entry},
     io,
     panic::{AssertUnwindSafe, catch_unwind},
-    sync::{Arc, Condvar, Mutex},
+    sync::{Arc, Condvar, Mutex, PoisonError},
     thread,
 };
 
 use semantic_embed_local::{EmbedError, Encoded, InputType, plan_batches};
-use tokio::sync::oneshot;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, oneshot};
 
 use super::models::{Model, Target};
 
@@ -25,7 +25,13 @@ pub(super) enum Output {
 
 pub(super) enum Reply {
     Complete(Vec<Output>),
-    Failed,
+    Failed(Failure),
+}
+
+#[derive(Clone)]
+pub(super) enum Failure {
+    Input(String),
+    Internal,
 }
 
 pub(super) struct Job {
@@ -33,6 +39,7 @@ pub(super) struct Job {
     operation: Operation,
     inputs: Vec<Encoded>,
     done: oneshot::Sender<Reply>,
+    slot: Option<OwnedSemaphorePermit>,
 }
 
 impl Job {
@@ -48,9 +55,15 @@ impl Job {
                 operation,
                 inputs,
                 done,
+                slot: None,
             },
             receiver,
         )
+    }
+
+    fn finish(mut self, reply: Reply) {
+        drop(self.slot.take());
+        let _ = self.done.send(reply);
     }
 
     fn is_interactive(&self) -> bool {
@@ -66,6 +79,9 @@ pub(super) struct Queue(Arc<Shared>);
 
 struct Shared {
     capacity: usize,
+    slots: Arc<Semaphore>,
+    #[cfg(test)]
+    submitted: tokio::sync::Notify,
     lanes: Mutex<Lanes>,
     ready: Condvar,
 }
@@ -74,7 +90,6 @@ struct Shared {
 struct Lanes {
     interactive: VecDeque<Job>,
     bulk: VecDeque<Job>,
-    closed: bool,
 }
 
 impl Lanes {
@@ -104,27 +119,56 @@ impl Queue {
     fn new(capacity: usize) -> Self {
         Self(Arc::new(Shared {
             capacity,
+            slots: Arc::new(Semaphore::new(capacity)),
+            #[cfg(test)]
+            submitted: tokio::sync::Notify::new(),
             lanes: Mutex::default(),
             ready: Condvar::new(),
         }))
     }
 
-    pub fn try_submit(&self, job: Job) -> Result<(), SubmitError> {
-        let mut lanes = self.0.lanes.lock().unwrap();
+    pub fn capacity(&self) -> usize {
+        self.0.capacity
+    }
+
+    pub fn check_available(&self) -> Result<(), SubmitError> {
+        let mut lanes = self.0.lanes.lock().unwrap_or_else(PoisonError::into_inner);
         lanes.prune();
-        if lanes.closed {
-            return Err(SubmitError::Closed);
+        if self.is_closed() {
+            Err(SubmitError::Closed)
+        } else if self.0.slots.available_permits() == 0 {
+            Err(SubmitError::Full)
+        } else {
+            Ok(())
         }
-        if lanes.interactive.len() + lanes.bulk.len() >= self.0.capacity {
-            return Err(SubmitError::Full);
-        }
+    }
+
+    pub fn is_closed(&self) -> bool {
+        self.0.slots.is_closed()
+    }
+
+    pub fn close(&self) {
+        self.0.close();
+    }
+
+    pub fn try_submit(&self, mut job: Job) -> Result<(), SubmitError> {
+        let mut lanes = self.0.lanes.lock().unwrap_or_else(PoisonError::into_inner);
+        lanes.prune();
+        job.slot = Some(self.0.slots.clone().try_acquire_owned()?);
         if job.is_interactive() {
             lanes.interactive.push_back(job);
         } else {
             lanes.bulk.push_back(job);
         }
         self.0.ready.notify_one();
+        #[cfg(test)]
+        self.0.submitted.notify_one();
         Ok(())
+    }
+
+    #[cfg(test)]
+    pub async fn submitted(&self) {
+        self.0.submitted.notified().await;
     }
 }
 
@@ -136,8 +180,8 @@ impl Drop for Queue {
 
 impl Shared {
     fn close(&self) {
-        let mut lanes = self.lanes.lock().unwrap();
-        lanes.closed = true;
+        let mut lanes = self.lanes.lock().unwrap_or_else(PoisonError::into_inner);
+        self.slots.close();
         lanes.interactive.clear();
         lanes.bulk.clear();
         self.ready.notify_one();
@@ -150,12 +194,30 @@ pub(super) enum SubmitError {
     Closed,
 }
 
+impl From<tokio::sync::TryAcquireError> for SubmitError {
+    fn from(error: tokio::sync::TryAcquireError) -> Self {
+        match error {
+            tokio::sync::TryAcquireError::NoPermits => Self::Full,
+            tokio::sync::TryAcquireError::Closed => Self::Closed,
+        }
+    }
+}
+
 pub(super) type Loaded = Arc<Mutex<HashSet<&'static str>>>;
 
 pub(super) struct Worker {
     pub queue: Queue,
     pub startup: oneshot::Receiver<Result<(), EmbedError>>,
     pub thread: thread::JoinHandle<()>,
+}
+
+// Close the queue if initialization fails or the worker exits unexpectedly.
+struct CloseOnExit(Arc<Shared>);
+
+impl Drop for CloseOnExit {
+    fn drop(&mut self) {
+        self.0.close();
+    }
 }
 
 pub(super) fn spawn(
@@ -169,13 +231,6 @@ pub(super) fn spawn(
     let thread = thread::Builder::new()
         .name("embedding-inference".into())
         .spawn(move || {
-            // Close the queue if initialization fails or the worker exits unexpectedly.
-            struct CloseOnExit(Arc<Shared>);
-            impl Drop for CloseOnExit {
-                fn drop(&mut self) {
-                    self.0.close();
-                }
-            }
             let _guard = CloseOnExit(shared.clone());
             let mut backend = Local {
                 models: HashMap::new(),
@@ -196,7 +251,7 @@ pub(super) fn spawn(
     })
 }
 
-trait Backend {
+pub(super) trait Backend {
     fn limits(&mut self, target: &Target) -> Result<(usize, usize), EmbedError>;
     fn forward(
         &mut self,
@@ -204,6 +259,8 @@ trait Backend {
         operation: Operation,
         inputs: &[Encoded],
     ) -> Result<Vec<Output>, EmbedError>;
+
+    fn reset(&mut self, _target: &Target) {}
 }
 
 struct Local {
@@ -242,29 +299,27 @@ impl Backend for Local {
         inputs: &[Encoded],
     ) -> Result<Vec<Output>, EmbedError> {
         self.load_safely(target)?;
-        let result = catch_unwind(AssertUnwindSafe(|| {
-            match (&self.models[target.spec.id], operation) {
-                (Model::Embedder(model), Operation::Embed { dims, .. }) => Ok(model
-                    .embed_encoded(inputs, Some(dims))?
-                    .into_iter()
-                    .map(Output::Vector)
-                    .collect()),
-                (Model::Reranker(model), Operation::Rerank) => Ok(model
-                    .score_encoded(inputs)?
-                    .into_iter()
-                    .map(Output::Score)
-                    .collect()),
-                _ => Err(EmbedError::Inference("job/model kind mismatch".into())),
-            }
-        }));
-        match result {
-            Ok(reply) => reply,
-            Err(_) => {
-                self.models.remove(target.spec.id);
-                self.loaded.lock().unwrap().remove(target.spec.id);
-                Err(EmbedError::Inference("model forward panicked".into()))
-            }
+        match (&self.models[target.spec.id], operation) {
+            (Model::Embedder(model), Operation::Embed { dims, .. }) => Ok(model
+                .embed_encoded(inputs, Some(dims))?
+                .into_iter()
+                .map(Output::Vector)
+                .collect()),
+            (Model::Reranker(model), Operation::Rerank) => Ok(model
+                .score_encoded(inputs)?
+                .into_iter()
+                .map(Output::Score)
+                .collect()),
+            _ => Err(EmbedError::Inference("job/model kind mismatch".into())),
         }
+    }
+
+    fn reset(&mut self, target: &Target) {
+        self.models.remove(target.spec.id);
+        self.loaded
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(target.spec.id);
     }
 }
 
@@ -275,7 +330,7 @@ fn run(shared: &Shared, backend: &mut impl Backend) {
     loop {
         // Keep any partially processed bulk set parked while interactive jobs are ready.
         let mut lanes = shared.lanes.lock().unwrap();
-        if lanes.closed {
+        if shared.slots.is_closed() {
             return;
         }
         if let Some(work) = &mut interactive {
@@ -321,7 +376,10 @@ impl Work {
         let (max_items, max_tokens) = match backend.limits(&target) {
             Ok(limits) => limits,
             Err(error) => {
-                fail(jobs, &error);
+                tracing::error!(%error, model = target.spec.id, "model load failed");
+                for job in jobs {
+                    job.finish(Reply::Failed(Failure::Internal));
+                }
                 return None;
             }
         };
@@ -384,7 +442,14 @@ impl Work {
                 continue;
             }
 
-            match backend.forward(&self.target, self.operation, &inputs) {
+            let result = catch_unwind(AssertUnwindSafe(|| {
+                backend.forward(&self.target, self.operation, &inputs)
+            }))
+            .unwrap_or_else(|_| {
+                backend.reset(&self.target);
+                Err(EmbedError::Inference("model forward panicked".into()))
+            });
+            match result {
                 Ok(outputs) => {
                     for ((request, index), output) in locations.into_iter().zip(outputs) {
                         let pending = self.jobs[request].as_mut().unwrap();
@@ -393,28 +458,30 @@ impl Work {
                         if pending.remaining == 0 {
                             let pending = self.jobs[request].take().unwrap();
                             let output = pending.outputs.into_iter().map(Option::unwrap).collect();
-                            let _ = pending.job.done.send(Reply::Complete(output));
+                            pending.job.finish(Reply::Complete(output));
                         }
                     }
-                    return self.batches.is_empty();
                 }
                 Err(error) => {
-                    fail(
-                        self.jobs.iter_mut().filter_map(Option::take).map(|p| p.job),
-                        &error,
-                    );
-                    return true;
+                    let failure = match error {
+                        EmbedError::InvalidInput(message) | EmbedError::Tokenizer(message) => {
+                            Failure::Input(message)
+                        }
+                        error => {
+                            tracing::error!(%error, model = self.target.spec.id, "model forward failed");
+                            Failure::Internal
+                        }
+                    };
+                    for (request, _) in locations {
+                        if let Some(pending) = self.jobs[request].take() {
+                            pending.job.finish(Reply::Failed(failure.clone()));
+                        }
+                    }
                 }
             }
+            return self.batches.is_empty();
         }
         true
-    }
-}
-
-fn fail(jobs: impl IntoIterator<Item = Job>, error: &EmbedError) {
-    tracing::error!(%error, "inference job failed");
-    for job in jobs {
-        let _ = job.done.send(Reply::Failed);
     }
 }
 
@@ -441,6 +508,20 @@ pub(super) fn gated(
         }
     });
     (queue, release, thread)
+}
+
+#[cfg(test)]
+pub(super) fn spawn_test(
+    capacity: usize,
+    mut backend: impl Backend + Send + 'static,
+) -> (Arc<Queue>, thread::JoinHandle<()>) {
+    let queue = Arc::new(Queue::new(capacity));
+    let shared = queue.0.clone();
+    let thread = thread::spawn(move || {
+        let _guard = CloseOnExit(shared.clone());
+        run(&shared, &mut backend);
+    });
+    (queue, thread)
 }
 
 #[cfg(test)]

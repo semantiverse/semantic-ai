@@ -375,14 +375,18 @@ curl -sS http://127.0.0.1:8095/v1/rerank \
   -d '{"query":"example","documents":["one","two"],"top_n":1,"return_documents":true}'
 ```
 
-By default both models load on first use. Supply `--embedder` or `--reranker` to serve
-only the listed IDs, or `--preload` to load configured weights before accepting requests.
-Set `SEMANTIC_EMBED_API_KEY` or `--api-key` to require Bearer authentication on `/v1/*`.
-Requests default to at most 512 inputs and 4,194,304 text characters. The shared inference
-queue defaults to 64 waiting jobs. A full queue returns HTTP 429 with `Retry-After: 1`.
-The worker prioritizes rerank requests and embeddings of up to eight inputs between
-forwards. Use `"truncate": false` on either endpoint to reject inputs exceeding the default
-runtime limits of 2,048 tokens per embedding and 512 tokens per query/document pair.
+The server resolves configured checkpoints and loads their tokenizers at startup. Without
+`--preload`, the first request per model pays the weight-loading cost. Supply `--embedder`
+or `--reranker` to serve only the listed IDs. Set `SEMANTIC_EMBED_API_KEY` or `--api-key`
+to require Bearer authentication on `/v1/*`.
+
+Requests default to at most 512 inputs and 4,194,304 text characters. A separate byte limit
+applies to the serialized JSON body. The shared inference queue defaults to 64 jobs,
+including jobs in active or coalesced batches. Saturated admission returns HTTP 429 with
+`Retry-After: 1`. Reranks always use the interactive lane, alongside embeddings of up to
+eight inputs. The worker checks that lane between forwards. Use `"truncate": false` on
+either endpoint to reject inputs exceeding the default runtime limits of 2,048 tokens
+per embedding and 512 tokens per query/document pair.
 
 For a Semantic OpenAI-compatible space, set the base URL to `http://127.0.0.1:8095/v1`
 and leave `input_type` unset so the server embeds the client-rendered text as given.
@@ -396,3 +400,6 @@ Both embedding models use normalized vectors and cosine similarity.
 Clients without templates can send `"input_type": "query"` or `"input_type": "document"`
 to apply the corresponding model prefix. The models endpoint publishes the prefixes and
 dimension metadata.
+
+For LangChain `OpenAIEmbeddings`, set `check_embedding_ctx_length=False` to send text.
+The endpoint rejects token ID arrays with HTTP 400.

@@ -41,10 +41,12 @@ checks availability locally. The `hub` feature can be disabled for local-only us
 Use `InputType::Raw` for text already formatted by the caller. Token counts
 include special tokens. Encodings report truncation per item and leave padding
 to the caller. `plan_batches` groups indices by descending token length within
-a padded-token budget. For reranking, `encode_pairs` caps the query at one
-quarter of the limit and uses the remaining content budget for the document.
+a padded-token budget. For reranking, `encode_pairs` keeps pairs that fit intact.
+For overflowing pairs it reserves up to a quarter of the limit for the query,
+lets the query use any extra space left by a short document, and gives the
+document the remaining content budget.
 
 `config::gte::GteConfig` reads the encoder config and exposes normalized RoPE
 frequencies through `rope_spec()?.inv_freq()`. Its tensor prefix is a loader
 hint. Use the tensor names in the weight file to verify it. Inference callers
-validate requested dimensions against `ModelSpec` before using `truncate_dims`.
+use `ModelSpec::validate_dims` before using `truncate_dims`.

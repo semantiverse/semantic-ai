@@ -12,8 +12,8 @@ pub mod vector;
 pub use batch::plan_batches;
 pub use error::EmbedError;
 pub use registry::{
-    Architecture, DEFAULT_EMBEDDER, DEFAULT_RERANKER, Metric, ModelKind, ModelSpec, Pooling,
-    Prompts, find, registry,
+    Architecture, DEFAULT_EMBEDDER, DEFAULT_RERANKER, Metric, ModelKind, ModelSpec, MrlDims,
+    Pooling, Prompts, find, registry,
 };
 pub use source::{ModelFiles, ModelSource};
 pub use text::{Encoded, InputType, TextTokenizer, TruncationPolicy};

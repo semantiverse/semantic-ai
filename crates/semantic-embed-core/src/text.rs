@@ -21,6 +21,7 @@ pub enum TruncationPolicy {
     Error,
 }
 
+#[derive(Debug)]
 pub struct TextTokenizer {
     tokenizer: Tokenizer,
     prompts: Prompts,
@@ -28,7 +29,7 @@ pub struct TextTokenizer {
     pad_id: u32,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Encoded {
     /// Unpadded IDs, including the tokenizer's special tokens.
     pub ids: Vec<u32>,
@@ -94,9 +95,10 @@ impl TextTokenizer {
 
     /// Encodes each query/document pair with the tokenizer's pair template.
     ///
-    /// The query can use at most a quarter of the total limit (and must fit alongside
-    /// the pair specials). Only the document is shortened to fit the remaining budget.
-    /// Under the Error policy, exceeding either budget rejects the input.
+    /// Pairs that fit the limit retain both sides in full. For an overflowing pair,
+    /// the query gets up to a quarter of the total limit, plus any space the full
+    /// document would leave available beyond that. The document gets the remaining
+    /// content budget. Under the Error policy, only overflowing pairs are rejected.
     pub fn encode_pairs(
         &self,
         query: &str,
@@ -108,14 +110,29 @@ impl TextTokenizer {
         }
 
         let budget = self.content_budget(true)?;
-        let mut query = self.encode_content(query)?;
-        let query_truncated = limit(&mut query, budget.min(self.max_tokens / 4), policy, "query")?;
-        let doc_budget = budget - query.len();
+        let query = self.encode_content(query)?;
         docs.iter()
             .map(|doc| {
                 let mut doc = self.encode_content(doc)?;
-                let doc_truncated = limit(&mut doc, doc_budget, policy, "document")?;
-                self.finish(query.clone(), Some(doc), query_truncated || doc_truncated)
+                let pair_len = query.len() + doc.len();
+                if pair_len <= budget {
+                    return self.finish(query.clone(), Some(doc), false);
+                }
+                if policy == TruncationPolicy::Error {
+                    return Err(EmbedError::InvalidInput(format!(
+                        "pair has {pair_len} content tokens but can fit {budget}"
+                    )));
+                }
+
+                let mut query = query.clone();
+                let query_budget = query
+                    .len()
+                    .min(self.max_tokens / 4)
+                    .max(budget.saturating_sub(doc.len()))
+                    .min(budget);
+                limit(&mut query, query_budget, policy, "query")?;
+                limit(&mut doc, budget - query.len(), policy, "document")?;
+                self.finish(query, Some(doc), true)
             })
             .collect()
     }
@@ -127,6 +144,11 @@ impl TextTokenizer {
             .encode_fast(text.as_ref(), true)
             .map(|encoding| encoding.len())
             .map_err(tokenizer_error)
+    }
+
+    /// The configured token limit, including special tokens.
+    pub fn max_tokens(&self) -> usize {
+        self.max_tokens
     }
 
     /// The ID to use when right-padding a batch.
@@ -314,6 +336,22 @@ mod tests {
     }
 
     #[test]
+    fn truncation_rejects_a_prompt_that_cannot_fit_with_special_tokens() {
+        let tokenizer = fixture(2);
+        let raw = tokenizer
+            .encode(&["a"], InputType::Raw, TruncationPolicy::Truncate)
+            .unwrap();
+        assert_eq!(raw[0].ids.len(), tokenizer.max_tokens());
+        assert!(raw[0].truncated);
+        for role in [InputType::Query, InputType::Document] {
+            assert!(matches!(
+                tokenizer.encode(&["a"], role, TruncationPolicy::Truncate),
+                Err(EmbedError::InvalidInput(_))
+            ));
+        }
+    }
+
+    #[test]
     fn pairs_preserve_the_capped_query_and_use_the_remaining_budget_for_documents() {
         let tokenizer = fixture(8);
         let query = "a b";
@@ -325,17 +363,37 @@ mod tests {
         assert!(result[0].truncated);
         assert_eq!(result[1].ids, [0, 6, 7, 2, 2, 8, 2]);
         assert!(!result[1].truncated);
-        let capped = tokenizer
-            .encode_pairs("a b a", &["c"], TruncationPolicy::Truncate)
+        let longer_query = "a b a";
+        let short_doc = "c";
+        let fitting = tokenizer
+            .encode_pairs(longer_query, &[short_doc], TruncationPolicy::Error)
             .unwrap();
-        assert_eq!(capped[0].ids, result[1].ids);
-        assert!(capped[0].truncated);
-        for (query, doc) in [(query, long_doc), ("a b a", "c")] {
-            assert!(matches!(
-                tokenizer.encode_pairs(query, &[doc], TruncationPolicy::Error),
-                Err(EmbedError::InvalidInput(_))
-            ));
-        }
+        assert_eq!(fitting[0].ids, [0, 6, 7, 6, 2, 2, 8, 2]);
+        assert!(!fitting[0].truncated);
+
+        let very_long_query = "a b a b a b";
+        let capped = tokenizer
+            .encode_pairs(
+                very_long_query,
+                &[long_doc, short_doc],
+                TruncationPolicy::Truncate,
+            )
+            .unwrap();
+        assert_eq!(capped[0], result[0]);
+        assert_eq!(capped[1].ids, fitting[0].ids);
+        assert!(capped[1].truncated);
+        assert!(matches!(
+            tokenizer.encode_pairs(query, &[long_doc], TruncationPolicy::Error),
+            Err(EmbedError::InvalidInput(_))
+        ));
+        let mixed = tokenizer
+            .encode_pairs(
+                longer_query,
+                &[long_doc, short_doc],
+                TruncationPolicy::Truncate,
+            )
+            .unwrap();
+        assert_eq!(mixed, [result[0].clone(), fitting[0].clone()]);
 
         let tokenizer = fixture(5);
         let full_query = tokenizer

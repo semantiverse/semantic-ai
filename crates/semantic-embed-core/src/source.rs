@@ -30,13 +30,13 @@ impl ModelFiles {
             ModelSource::Hub => hub_file(spec, file).fetch(),
             ModelSource::Dir(dir) => {
                 let path = dir.join(file);
-                if path.is_file() {
+                if path.metadata()?.is_file() {
                     Ok(path)
                 } else {
-                    Err(EmbedError::Download {
-                        path: path.display().to_string(),
-                        reason: "expected a local file".into(),
-                    })
+                    Err(EmbedError::Config(format!(
+                        "expected a local file at {}",
+                        path.display()
+                    )))
                 }
             }
         };

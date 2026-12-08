@@ -13,8 +13,9 @@ pub fn l2_normalize(v: &mut [f32]) {
 }
 
 /// Keeps the first `dims` coordinates and optionally normalizes the prefix.
-/// The caller validates the requested dimensions against its model.
+/// Requires `0 < dims <= v.len()`. Validate dimensions against the model first.
 pub fn truncate_dims(v: &mut Vec<f32>, dims: u32, renormalize: bool) {
+    debug_assert!(dims > 0 && dims as usize <= v.len());
     v.truncate(dims as usize);
     if renormalize {
         l2_normalize(v);

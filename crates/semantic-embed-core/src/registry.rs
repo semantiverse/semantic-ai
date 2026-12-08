@@ -35,6 +35,19 @@ pub struct Prompts {
     pub document: Option<&'static str>,
 }
 
+/// Dimension choices supplied by a model's Matryoshka representation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MrlDims {
+    /// The model only supports its native dimensions.
+    Fixed,
+    List(&'static [u32]),
+    /// Both bounds are inclusive.
+    Range {
+        min: u32,
+        max: u32,
+    },
+}
+
 /// Static, versioned description of a registry model. Its semantics are immutable per ID.
 #[derive(Clone, Debug)]
 pub struct ModelSpec {
@@ -49,8 +62,8 @@ pub struct ModelSpec {
     pub gated: bool,
     /// Native embedding dimensions. Rerankers use zero.
     pub dims: u32,
-    /// Allowed reduced dimensions, in ascending order.
-    pub mrl_dims: &'static [u32],
+    /// Dimension choices in addition to the native size.
+    pub mrl_dims: MrlDims,
     /// Model context limit, including special tokens.
     pub max_tokens: usize,
     /// Default runtime context limit.
@@ -62,22 +75,39 @@ pub struct ModelSpec {
     pub multilingual: bool,
 }
 
+impl ModelSpec {
+    /// Whether this embedder can produce vectors of the requested size.
+    pub fn supports_dims(&self, dims: u32) -> bool {
+        self.kind == ModelKind::Embedder
+            && dims > 0
+            && (dims == self.dims
+                || match self.mrl_dims {
+                    MrlDims::Fixed => false,
+                    MrlDims::List(allowed) => allowed.contains(&dims),
+                    MrlDims::Range { min, max } => (min..=max).contains(&dims),
+                })
+    }
+
+    /// Resolves an optional embedding dimension override, defaulting to native size.
+    pub fn validate_dims(&self, dims: Option<u32>) -> Result<u32, EmbedError> {
+        let dims = dims.unwrap_or(self.dims);
+        if self.supports_dims(dims) {
+            Ok(dims)
+        } else {
+            Err(EmbedError::InvalidInput(format!(
+                "model {:?} does not support embedding dimensions {dims}",
+                self.id
+            )))
+        }
+    }
+}
+
 const NO_PROMPTS: Prompts = Prompts {
     query: None,
     document: None,
 };
 
 const GTE_NATIVE_DIMS: u32 = 768;
-const GTE_MIN_DIMS: u32 = 128;
-const GTE_MRL_DIMS: [u32; (GTE_NATIVE_DIMS - GTE_MIN_DIMS) as usize] = {
-    let mut dims = [0; (GTE_NATIVE_DIMS - GTE_MIN_DIMS) as usize];
-    let mut index = 0;
-    while index < dims.len() {
-        dims[index] = GTE_MIN_DIMS + index as u32;
-        index += 1;
-    }
-    dims
-};
 
 static MODELS: &[ModelSpec] = &[
     ModelSpec {
@@ -89,7 +119,7 @@ static MODELS: &[ModelSpec] = &[
         license: "Apache-2.0",
         gated: false,
         dims: 768,
-        mrl_dims: &[256],
+        mrl_dims: MrlDims::List(&[256]),
         max_tokens: 8192,
         default_max_tokens: 2048,
         pooling: Pooling::Cls,
@@ -110,7 +140,10 @@ static MODELS: &[ModelSpec] = &[
         license: "Apache-2.0",
         gated: false,
         dims: GTE_NATIVE_DIMS,
-        mrl_dims: &GTE_MRL_DIMS,
+        mrl_dims: MrlDims::Range {
+            min: 128,
+            max: GTE_NATIVE_DIMS,
+        },
         max_tokens: 8192,
         default_max_tokens: 2048,
         pooling: Pooling::Cls,
@@ -128,7 +161,7 @@ static MODELS: &[ModelSpec] = &[
         license: "Apache-2.0",
         gated: false,
         dims: 0,
-        mrl_dims: &[],
+        mrl_dims: MrlDims::Fixed,
         max_tokens: 8192,
         default_max_tokens: 512,
         pooling: Pooling::Cls,
@@ -150,4 +183,37 @@ pub fn find(id: &str) -> Result<&'static ModelSpec, EmbedError> {
         .iter()
         .find(|spec| spec.id == id)
         .ok_or_else(|| EmbedError::UnknownModel(id.into()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validates_native_and_matryoshka_dimensions() {
+        for (id, dims, accepted) in [
+            (DEFAULT_EMBEDDER, None, Some(768)),
+            (DEFAULT_EMBEDDER, Some(256), Some(256)),
+            (DEFAULT_EMBEDDER, Some(257), None),
+            ("gte-multilingual-base", Some(127), None),
+            ("gte-multilingual-base", Some(128), Some(128)),
+            ("gte-multilingual-base", Some(257), Some(257)),
+            ("gte-multilingual-base", Some(768), Some(768)),
+            ("gte-multilingual-base", Some(769), None),
+            (DEFAULT_RERANKER, None, None),
+        ] {
+            let model = find(id).unwrap();
+            assert_eq!(
+                model.supports_dims(dims.unwrap_or(model.dims)),
+                accepted.is_some()
+            );
+            match accepted {
+                Some(accepted) => assert_eq!(model.validate_dims(dims).unwrap(), accepted),
+                None => assert!(matches!(
+                    model.validate_dims(dims),
+                    Err(EmbedError::InvalidInput(_))
+                )),
+            }
+        }
+    }
 }

@@ -78,6 +78,11 @@ Use `gte-multilingual-reranker-base` to rerank retrieved text candidates.
 Pass the query and candidates directly, and map each result to its index and
 score for Semantic's reranker interface.
 
+## Benchmarks
+
+See [CPU embedding benchmarks](BENCHMARKS.md) for reproduction commands,
+measured throughput, and Semantic CPU reranking guidance.
+
 ## Reference parity
 
 Offline tests use `test-util` to write small random checkpoints and exercise

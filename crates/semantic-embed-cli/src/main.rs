@@ -13,12 +13,13 @@ use semantic_embed_local::{
 };
 use serde_json::json;
 
+mod bench;
 mod serve;
 
 #[derive(Parser)]
 #[command(name = "semantic-embed", version, about)]
 struct Cli {
-    /// CPU threads, defaulting to the number of physical cores.
+    /// CPU threads, defaulting to physical cores capped by available parallelism.
     #[arg(long, global = true, env = "SEMANTIC_EMBED_THREADS")]
     threads: Option<NonZeroUsize>,
     /// Inference device (cpu, cuda, cuda:INDEX, or metal).
@@ -62,6 +63,8 @@ enum Command {
         top_n: Option<usize>,
         documents: Vec<String>,
     },
+    /// Benchmark a cached model in release mode.
+    Bench(bench::Args),
     /// Serve the local HTTP API.
     Serve(serve::Args),
 }
@@ -114,8 +117,14 @@ fn main() -> Result<(), anyhow::Error> {
     let cli = Cli::parse();
     let threads = cli
         .threads
-        .map_or_else(num_cpus::get_physical, NonZeroUsize::get)
-        .max(1)
+        .map_or_else(
+            || {
+                let physical = num_cpus::get_physical().max(1);
+                std::thread::available_parallelism()
+                    .map_or(physical, |available| physical.min(available.get()))
+            },
+            NonZeroUsize::get,
+        )
         .to_string();
     // SAFETY: this is before initialization of tracing, Candle, and the Tokio runtime.
     unsafe {
@@ -220,6 +229,7 @@ fn main() -> Result<(), anyhow::Error> {
             out.flush()?;
             Ok(())
         }
+        Command::Bench(args) => bench::run(args, model_dir, cli.device),
         Command::Serve(args) => serve::run(args, model_dir, cli.device),
     }
 }

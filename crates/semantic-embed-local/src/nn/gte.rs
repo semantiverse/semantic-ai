@@ -147,8 +147,9 @@ impl Layer {
     ) -> Result<Tensor, Error> {
         let attention = self.attention.forward(x, mask, rope, score_budget)?;
         let x = self.attn_norm.forward(&(x + attention)?)?;
-        let gated = (self.up.forward(&x)? * self.gate.forward(&x)?.gelu_erf()?)?;
-        let mlp = self.down.forward(&gated)?;
+        let gated =
+            (super::project(&self.up, &x)? * super::project(&self.gate, &x)?.gelu_erf()?)?;
+        let mlp = super::project(&self.down, &gated)?;
         self.mlp_norm.forward(&(x + mlp)?)
     }
 }

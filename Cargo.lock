@@ -6279,6 +6279,7 @@ dependencies = [
  "candle-core",
  "candle-nn",
  "rand 0.9.5",
+ "rayon",
  "semantic-embed-core",
  "semantic-embed-local",
  "serde",

@@ -354,12 +354,13 @@ se embed --input-type query --dims 256 "What is semantic search?"
 printf '%s\n' 'First document' 'Second document' | se embed --input-type document
 se rerank --query "How does local inference work?" --top-n 1 "Runs on CPU." "Paris is in France."
 se serve --bind 127.0.0.1:8095
+se bench --model arctic-embed-m-v2.0 --json
 ```
 
 `embed` writes one JSONL record per input with its index, token count, truncation flag, and
 vector. `rerank` writes a JSON array in descending score order. Both read one input per
 stdin line when given no positional texts. Global options include `--threads` (defaults to
-physical cores), `--model-dir DIR` (reads `DIR/<model-id>`), and
+physical cores capped by available parallelism), `--model-dir DIR` (reads `DIR/<model-id>`), and
 `--device cpu|cuda[:index]|metal` (GPU backends need their respective build feature).
 
 The server exposes `POST /v1/embeddings` (OpenAI text inputs, optional `dimensions` and

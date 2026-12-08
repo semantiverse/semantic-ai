@@ -11,6 +11,9 @@ mod nn;
 mod reranker;
 mod runtime;
 
+#[cfg(feature = "bench")]
+pub mod bench;
+
 #[cfg(feature = "test-util")]
 pub mod testing;
 

@@ -1,5 +1,5 @@
 use candle_core::{Error, Tensor};
-use candle_nn::{Linear, Module, VarBuilder, linear, ops::softmax_last_dim};
+use candle_nn::{Linear, VarBuilder, linear, ops::softmax_last_dim};
 
 use super::rope::Rope;
 
@@ -40,10 +40,8 @@ impl Attention {
     ) -> Result<Tensor, Error> {
         let (batch, len, hidden) = x.dims3()?;
         // Split the packed projection into dense [batch, head, token, channel] tensors.
-        let packed = self
-            .qkv
-            .forward(x)?
-            .reshape((batch, len, 3, self.heads, self.head_dim))?;
+        let packed =
+            super::project(&self.qkv, x)?.reshape((batch, len, 3, self.heads, self.head_dim))?;
         let split = |part| {
             packed
                 .narrow(2, part, 1)?
@@ -56,8 +54,10 @@ impl Attention {
         let v = split(2)?;
         drop(packed);
         let context = attend(&q, &k, &v, mask, score_budget)?;
-        self.output
-            .forward(&context.transpose(1, 2)?.reshape((batch, len, hidden))?)
+        super::project(
+            &self.output,
+            &context.transpose(1, 2)?.reshape((batch, len, hidden))?,
+        )
     }
 }
 

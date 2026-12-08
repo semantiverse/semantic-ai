@@ -6252,6 +6252,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "semantic-embed-local"
+version = "0.1.0"
+dependencies = [
+ "candle-core",
+ "candle-nn",
+ "rand 0.9.5",
+ "semantic-embed-core",
+ "semantic-embed-local",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokenizers",
+]
+
+[[package]]
 name = "semantic-image-cli"
 version = "0.1.0"
 dependencies = [

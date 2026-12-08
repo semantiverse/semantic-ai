@@ -1,0 +1,28 @@
+[package]
+name = "semantic-embed-local"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Local mGTE text embedding and cross-encoder reranking on Candle"
+publish = false
+
+[features]
+default = ["hub"]
+hub = ["semantic-embed-core/hub"]
+cuda = ["candle-core/cuda", "candle-nn/cuda"]
+metal = ["candle-core/metal", "candle-nn/metal"]
+test-util = ["dep:rand", "dep:serde_json", "dep:tempfile", "dep:tokenizers"]
+
+[dependencies]
+candle-core = "0.11.1"
+candle-nn = "0.11.1"
+semantic-embed-core = { path = "../semantic-embed-core", default-features = false }
+rand = { version = "0.9", optional = true }
+serde_json = { version = "1", optional = true }
+tempfile = { version = "3", optional = true }
+tokenizers = { version = "0.23", default-features = false, features = ["fancy-regex"], optional = true }
+
+[dev-dependencies]
+semantic-embed-local = { path = ".", default-features = false, features = ["test-util"] }
+serde = { version = "1", features = ["derive"] }

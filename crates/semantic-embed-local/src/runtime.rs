@@ -1,15 +1,18 @@
+use std::borrow::Borrow;
+
 use candle_core::Tensor;
 use semantic_embed_core::config::gte::GteConfig;
 
 use crate::{
     EmbedError, Encoded, LoadOptions, ModelFiles, ModelKind, ModelSpec, Pooling, TextTokenizer,
-    config_error, find, inference_error, nn::gte::GteEncoder, plan_batches,
+    config_error, find, inference_error, nn::gte::GteEncoder,
 };
 
 pub(crate) struct Runtime {
     model: GteEncoder,
     pub(crate) tokenizer: TextTokenizer,
     options: LoadOptions,
+    pub(crate) attention_score_budget: usize,
 }
 
 impl Runtime {
@@ -69,57 +72,62 @@ impl Runtime {
             model,
             tokenizer,
             options: options.clone(),
+            attention_score_budget: 16 * 1024 * 1024,
         })
     }
 
-    pub(crate) fn predict(
-        &self,
-        encoded: &[Encoded],
-        lengths: &[usize],
-        mut collect: impl FnMut(&[usize], Tensor) -> Result<(), EmbedError>,
-    ) -> Result<(), EmbedError> {
-        if lengths.contains(&0) {
+    pub(crate) fn batch_limits(&self) -> (usize, usize) {
+        (self.options.max_batch_items, self.options.max_batch_tokens)
+    }
+
+    /// The caller handles an empty batch before invoking the model.
+    pub(crate) fn predict(&self, batch: &[impl Borrow<Encoded>]) -> Result<Tensor, EmbedError> {
+        let size = batch.len();
+        let mut shortest = usize::MAX;
+        let mut width = 0;
+        for item in batch {
+            let len = item.borrow().ids.len();
+            shortest = shortest.min(len);
+            width = width.max(len);
+        }
+        let max_tokens = self.tokenizer.max_tokens();
+        if shortest == 0 || width > max_tokens {
+            return Err(EmbedError::InvalidInput(format!(
+                "encoded sequences must contain 1..={max_tokens} tokens"
+            )));
+        }
+        let padded = size
+            .checked_mul(width)
+            .ok_or_else(|| EmbedError::InvalidInput("encoded batch size overflow".into()))?;
+        let (max_items, max_batch_tokens) = self.batch_limits();
+        if size > max_items || (size > 1 && padded > max_batch_tokens) {
             return Err(EmbedError::InvalidInput(
-                "tokenizer produced an empty sequence".into(),
+                "encoded batch exceeds batch limits".into(),
             ));
         }
 
-        for batch in plan_batches(
-            lengths,
-            self.options.max_batch_items,
-            self.options.max_batch_tokens,
-        ) {
-            let width = lengths[batch[0]];
-            let device = &self.options.device;
-            let mut ids = Vec::with_capacity(batch.len() * width);
-            for (row, &index) in batch.iter().enumerate() {
-                ids.extend_from_slice(&encoded[index].ids);
-                ids.resize((row + 1) * width, self.tokenizer.pad_id());
-            }
-            let ids =
-                Tensor::from_vec(ids, (batch.len(), width), device).map_err(inference_error)?;
-
-            // Only mask padded positions. A pad ID occurring in text is still a valid token.
-            let mask = if lengths[*batch.last().unwrap()] < width {
-                let mut mask = Vec::with_capacity(batch.len() * width);
-                for (row, &index) in batch.iter().enumerate() {
-                    mask.resize(row * width + lengths[index], 0f32);
-                    mask.resize((row + 1) * width, f32::NEG_INFINITY);
-                }
-                Some(
-                    Tensor::from_vec(mask, (batch.len(), 1, 1, width), device)
-                        .map_err(inference_error)?,
-                )
-            } else {
-                None
-            };
-            let output = self
-                .model
-                .predict(&ids, mask.as_ref())
-                .map_err(inference_error)?;
-            collect(&batch, output)?;
+        let device = &self.options.device;
+        let mut ids = Vec::with_capacity(padded);
+        for (row, item) in batch.iter().enumerate() {
+            ids.extend_from_slice(&item.borrow().ids);
+            ids.resize((row + 1) * width, self.tokenizer.pad_id());
         }
-        Ok(())
+        let ids = Tensor::from_vec(ids, (size, width), device).map_err(inference_error)?;
+
+        // Mask padded positions by length so any pad ID in the input stays visible.
+        let mask = if shortest < width {
+            let mut mask = Vec::with_capacity(padded);
+            for (row, item) in batch.iter().enumerate() {
+                mask.resize(row * width + item.borrow().ids.len(), 0f32);
+                mask.resize((row + 1) * width, f32::NEG_INFINITY);
+            }
+            Some(Tensor::from_vec(mask, (size, 1, 1, width), device).map_err(inference_error)?)
+        } else {
+            None
+        };
+        self.model
+            .predict(&ids, mask.as_ref(), self.attention_score_budget)
+            .map_err(inference_error)
     }
 }
 

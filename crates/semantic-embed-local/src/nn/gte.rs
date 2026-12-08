@@ -1,7 +1,7 @@
 use std::path::Path;
 
 use candle_core::{DType, Device, Error, Tensor, safetensors::MmapedSafetensors};
-use candle_nn::{LayerNorm, Linear, Module, VarBuilder, layer_norm, linear, linear_no_bias};
+use candle_nn::{LayerNorm, Linear, Module, VarBuilder, layer_norm, linear};
 use semantic_embed_core::config::gte::{GteConfig, RopeSpec};
 
 use super::{attention::Attention, rope::Rope};
@@ -72,7 +72,12 @@ impl GteEncoder {
         })
     }
 
-    fn forward(&self, ids: &Tensor, mask: Option<&Tensor>) -> Result<Tensor, Error> {
+    fn forward(
+        &self,
+        ids: &Tensor,
+        mask: Option<&Tensor>,
+        score_budget: usize,
+    ) -> Result<Tensor, Error> {
         let (batch, len) = ids.dims2()?;
         // Gather first so the large vocabulary table stays in its stored dtype.
         let words = self.words.index_select(&ids.flatten_all()?, 0)?;
@@ -83,14 +88,19 @@ impl GteEncoder {
             .embedding_norm
             .forward(&words.broadcast_add(&self.token_type)?)?;
         for layer in &self.layers {
-            hidden = layer.forward(&hidden, mask, &self.rope)?;
+            hidden = layer.forward(&hidden, mask, &self.rope, score_budget)?;
         }
         Ok(hidden)
     }
 
-    pub(crate) fn predict(&self, ids: &Tensor, mask: Option<&Tensor>) -> Result<Tensor, Error> {
+    pub(crate) fn predict(
+        &self,
+        ids: &Tensor,
+        mask: Option<&Tensor>,
+        score_budget: usize,
+    ) -> Result<Tensor, Error> {
         let cls = self
-            .forward(ids, mask)?
+            .forward(ids, mask, score_budget)?
             .narrow(1, 0, 1)?
             .squeeze(1)?
             .contiguous()?;
@@ -104,7 +114,8 @@ impl GteEncoder {
 struct Layer {
     attention: Attention,
     attn_norm: LayerNorm,
-    up_gate: Linear,
+    up: Linear,
+    gate: Linear,
     down: Linear,
     mlp_norm: LayerNorm,
 }
@@ -114,26 +125,29 @@ impl Layer {
         let hidden = config.hidden_size;
         let inter = config.intermediate_size;
         let eps = config.layer_norm_eps;
+        let up_gate = vb
+            .pp("mlp.up_gate_proj")
+            .get((2 * inter, hidden), "weight")?;
         Ok(Self {
             attention: Attention::load(hidden, config.num_attention_heads, vb.pp("attention"))?,
             attn_norm: layer_norm(hidden, eps, vb.pp("attn_ln"))?,
-            up_gate: linear_no_bias(hidden, inter * 2, vb.pp("mlp.up_gate_proj"))?,
+            up: Linear::new(up_gate.narrow(0, 0, inter)?, None),
+            gate: Linear::new(up_gate.narrow(0, inter, inter)?, None),
             down: linear(inter, hidden, vb.pp("mlp.down_proj"))?,
             mlp_norm: layer_norm(hidden, eps, vb.pp("mlp_ln"))?,
         })
     }
 
-    fn forward(&self, x: &Tensor, mask: Option<&Tensor>, rope: &Rope) -> Result<Tensor, Error> {
-        let x = self
-            .attn_norm
-            .forward(&(x + self.attention.forward(x, mask, rope)?)?)?;
-        let gated = {
-            let up_gate = self.up_gate.forward(&x)?;
-            let inter = self.down.weight().dim(1)?;
-            let up = up_gate.narrow(2, 0, inter)?;
-            let gate = up_gate.narrow(2, inter, inter)?.gelu_erf()?;
-            (up * gate)?
-        };
+    fn forward(
+        &self,
+        x: &Tensor,
+        mask: Option<&Tensor>,
+        rope: &Rope,
+        score_budget: usize,
+    ) -> Result<Tensor, Error> {
+        let attention = self.attention.forward(x, mask, rope, score_budget)?;
+        let x = self.attn_norm.forward(&(x + attention)?)?;
+        let gated = (self.up.forward(&x)? * self.gate.forward(&x)?.gelu_erf()?)?;
         let mlp = self.down.forward(&gated)?;
         self.mlp_norm.forward(&(x + mlp)?)
     }

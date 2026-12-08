@@ -51,6 +51,17 @@ fn reranking_preserves_scores_across_order_and_batch_splitting_and_reports_usage
     .unwrap();
     let perm = [2, 0, 3, 1];
     let reordered = perm.map(|i| documents[i]);
+    let encoded = batched
+        .tokenizer()
+        .encode_pairs(query, &reordered, options.truncation)
+        .unwrap();
+    let scores = batched.score_encoded(&encoded).unwrap();
+    let expected_scores = perm.map(|index| base.results[idx(index)].score);
+    close(&scores, &expected_scores);
+    assert!(matches!(
+        serial.score_encoded(&encoded),
+        Err(EmbedError::InvalidInput(_))
+    ));
     let result = serial.rerank(query, &reordered, &options).unwrap();
     assert_eq!(result.tokens, base.tokens);
     assert_eq!(result.truncated, [3]);

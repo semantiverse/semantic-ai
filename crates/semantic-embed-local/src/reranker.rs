@@ -1,5 +1,8 @@
+use std::borrow::Borrow;
+
 use crate::{
-    EmbedError, LoadOptions, ModelFiles, ModelKind, ModelSpec, TruncationPolicy, inference_error,
+    EmbedError, Encoded, LoadOptions, ModelFiles, ModelKind, ModelSpec, TextTokenizer,
+    TruncationPolicy, inference_error, plan_batches,
     runtime::{Runtime, truncated_indices},
 };
 
@@ -62,6 +65,21 @@ impl CrossEncoder {
         self.spec
     }
 
+    pub fn tokenizer(&self) -> &TextTokenizer {
+        &self.runtime.tokenizer
+    }
+
+    /// Returns the maximum items and padded tokens per batch, respectively.
+    pub fn batch_limits(&self) -> (usize, usize) {
+        self.runtime.batch_limits()
+    }
+
+    /// Runs one caller-planned batch, returning sigmoid scores in the supplied order.
+    /// Use this model's pair tokenizer and batch limits. Empty batches return empty.
+    pub fn score_encoded(&self, batch: &[Encoded]) -> Result<Vec<f32>, EmbedError> {
+        Ok(self.logits_batch(batch)?.into_iter().map(sigmoid).collect())
+    }
+
     pub fn rerank(
         &self,
         query: &str,
@@ -69,24 +87,26 @@ impl CrossEncoder {
         options: &RerankOptions,
     ) -> Result<Reranking, EmbedError> {
         let encoded = self
-            .runtime
-            .tokenizer
+            .tokenizer()
             .encode_pairs(query, documents, options.truncation)?;
         let lengths: Vec<_> = encoded.iter().map(|item| item.ids.len()).collect();
         let mut results = Vec::with_capacity(documents.len());
 
-        self.runtime.predict(&encoded, &lengths, |batch, output| {
-            let logits = output
-                .squeeze(1)
-                .and_then(|output| output.to_vec1::<f32>())
-                .map_err(inference_error)?;
-            results.extend(batch.iter().zip(logits).map(|(&index, logit)| Ranked {
-                index,
-                score: 1.0 / (1.0 + (-logit).exp()),
-                logit,
-            }));
-            Ok(())
-        })?;
+        let (max_items, max_tokens) = self.batch_limits();
+        for indices in plan_batches(&lengths, max_items, max_tokens) {
+            let batch: Vec<_> = indices.iter().map(|&index| &encoded[index]).collect();
+            let logits = self.logits_batch(&batch)?;
+            results.extend(
+                indices
+                    .into_iter()
+                    .zip(logits)
+                    .map(|(index, logit)| Ranked {
+                        index,
+                        score: sigmoid(logit),
+                        logit,
+                    }),
+            );
+        }
         results.sort_unstable_by(|a, b| {
             b.score
                 .total_cmp(&a.score)
@@ -102,4 +122,19 @@ impl CrossEncoder {
             truncated: truncated_indices(&encoded),
         })
     }
+
+    fn logits_batch(&self, batch: &[impl Borrow<Encoded>]) -> Result<Vec<f32>, EmbedError> {
+        if batch.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.runtime
+            .predict(batch)?
+            .squeeze(1)
+            .and_then(|output| output.to_vec1::<f32>())
+            .map_err(inference_error)
+    }
+}
+
+fn sigmoid(logit: f32) -> f32 {
+    1.0 / (1.0 + (-logit).exp())
 }

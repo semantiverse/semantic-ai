@@ -51,7 +51,7 @@ impl Default for LoadOptions {
             device: Device::Cpu,
             max_tokens: None,
             max_batch_items: 64,
-            max_batch_tokens: 16_384,
+            max_batch_tokens: 4096,
         }
     }
 }

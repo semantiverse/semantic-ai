@@ -1,6 +1,8 @@
+use std::borrow::Borrow;
+
 use crate::{
-    EmbedError, InputType, LoadOptions, ModelFiles, ModelKind, ModelSpec, TextTokenizer,
-    TruncationPolicy, inference_error,
+    EmbedError, Encoded, InputType, LoadOptions, ModelFiles, ModelKind, ModelSpec, TextTokenizer,
+    TruncationPolicy, inference_error, plan_batches,
     runtime::{Runtime, truncated_indices},
     truncate_dims,
 };
@@ -11,6 +13,7 @@ pub struct EmbedderInfo {
     pub spec: &'static ModelSpec,
     pub max_tokens: usize,
     pub max_batch_items: usize,
+    pub max_batch_tokens: usize,
     /// Advisory character limit per input. Actual truncation is reported per input.
     pub max_input_chars: usize,
 }
@@ -44,7 +47,7 @@ pub struct Embeddings {
 
 /// A local embedding model. Call inference on a blocking thread in async applications.
 pub struct TextEmbedder {
-    runtime: Runtime,
+    pub(crate) runtime: Runtime,
     info: EmbedderInfo,
 }
 
@@ -67,6 +70,7 @@ impl TextEmbedder {
                 spec,
                 max_tokens,
                 max_batch_items: options.max_batch_items,
+                max_batch_tokens: options.max_batch_tokens,
                 max_input_chars: max_tokens.saturating_mul(4),
             },
         })
@@ -81,31 +85,67 @@ impl TextEmbedder {
     }
 
     pub fn embed(&self, texts: &[&str], options: &EmbedOptions) -> Result<Embeddings, EmbedError> {
-        let spec = self.info.spec;
-        let dims = spec.validate_dims(options.dims)?;
-        if dims > spec.dims {
-            return Err(EmbedError::Config(
-                "MRL dimensions exceed the model's hidden size".into(),
-            ));
-        }
+        let dims = self.validate_dims(options.dims)?;
         let encoded = self
             .tokenizer()
             .encode(texts, options.input_type, options.truncation)?;
         let tokens: Vec<_> = encoded.iter().map(|item| item.ids.len()).collect();
         let mut vectors = vec![Vec::new(); texts.len()];
 
-        self.runtime.predict(&encoded, &tokens, |batch, output| {
-            let pooled = output.to_vec2::<f32>().map_err(inference_error)?;
-            for (&index, mut vector) in batch.iter().zip(pooled) {
-                truncate_dims(&mut vector, dims, spec.normalized);
+        for indices in plan_batches(
+            &tokens,
+            self.info.max_batch_items,
+            self.info.max_batch_tokens,
+        ) {
+            let batch: Vec<_> = indices.iter().map(|&index| &encoded[index]).collect();
+            for (index, vector) in indices.into_iter().zip(self.embed_batch(&batch, dims)?) {
                 vectors[index] = vector;
             }
-            Ok(())
-        })?;
+        }
         Ok(Embeddings {
             vectors,
             tokens,
             truncated: truncated_indices(&encoded),
         })
+    }
+
+    /// Runs one caller-planned batch, returning vectors in the supplied order.
+    /// Use this model's tokenizer and the limits from `info()`. Empty batches return empty.
+    pub fn embed_encoded(
+        &self,
+        batch: &[Encoded],
+        dims: Option<u32>,
+    ) -> Result<Vec<Vec<f32>>, EmbedError> {
+        self.embed_batch(batch, self.validate_dims(dims)?)
+    }
+
+    fn validate_dims(&self, dims: Option<u32>) -> Result<u32, EmbedError> {
+        let spec = self.info.spec;
+        let dims = spec.validate_dims(dims)?;
+        if dims > spec.dims {
+            return Err(EmbedError::Config(
+                "MRL dimensions exceed the model's hidden size".into(),
+            ));
+        }
+        Ok(dims)
+    }
+
+    fn embed_batch(
+        &self,
+        batch: &[impl Borrow<Encoded>],
+        dims: u32,
+    ) -> Result<Vec<Vec<f32>>, EmbedError> {
+        if batch.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut vectors = self
+            .runtime
+            .predict(batch)?
+            .to_vec2::<f32>()
+            .map_err(inference_error)?;
+        for vector in &mut vectors {
+            truncate_dims(vector, dims, self.info.spec.normalized);
+        }
+        Ok(vectors)
     }
 }

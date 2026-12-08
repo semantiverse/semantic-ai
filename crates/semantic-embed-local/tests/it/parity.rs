@@ -1,5 +1,3 @@
-use std::time::Instant;
-
 use semantic_embed_local::{
     CrossEncoder, DEFAULT_EMBEDDER, DEFAULT_RERANKER, EmbedOptions, InputType, LoadOptions,
     RerankOptions, TextEmbedder,
@@ -67,36 +65,6 @@ fn parity_arctic() {
     verify_embeddings(
         &model,
         include_str!("../data/parity/arctic-embed-m-v2.0.json"),
-    );
-
-    let doc = " solar".repeat(254);
-    let docs = [doc.as_str(); 8];
-    let start = Instant::now();
-    let batch = model
-        .embed(
-            &docs,
-            &EmbedOptions {
-                input_type: InputType::Document,
-                ..EmbedOptions::default()
-            },
-        )
-        .unwrap();
-    let rate = docs.len() as f64 / start.elapsed().as_secs_f64();
-    let start = Instant::now();
-    model
-        .embed(
-            &["How do solar panels generate electricity?"],
-            &EmbedOptions {
-                input_type: InputType::Query,
-                ..EmbedOptions::default()
-            },
-        )
-        .unwrap();
-    println!(
-        "Arctic CPU: {rate:.2} docs/s (batch of {} × {} tokens), {:.2} ms query",
-        docs.len(),
-        batch.tokens[0],
-        start.elapsed().as_secs_f64() * 1000.0
     );
 }
 

@@ -12,11 +12,22 @@ pub(super) struct Attention {
 
 impl Attention {
     pub(super) fn load(hidden: usize, heads: usize, vb: VarBuilder<'_>) -> Result<Self, Error> {
+        let head_dim = hidden / heads;
+        let scale = (head_dim as f64).sqrt().recip();
+        // Scale the query projection once. The scalar commutes with the rotary transform.
+        let scale_query = |tensor: Tensor| {
+            let query = tensor.narrow(0, 0, hidden)?.affine(scale, 0.0)?;
+            let key_value = tensor.narrow(0, hidden, 2 * hidden)?;
+            Tensor::cat(&[query, key_value], 0)
+        };
+        let qkv = vb.pp("qkv_proj");
+        let weight = scale_query(qkv.get((3 * hidden, hidden), "weight")?)?;
+        let bias = scale_query(qkv.get(3 * hidden, "bias")?)?;
         Ok(Self {
-            qkv: linear(hidden, 3 * hidden, vb.pp("qkv_proj"))?,
+            qkv: Linear::new(weight, Some(bias)),
             output: linear(hidden, hidden, vb.pp("o_proj"))?,
             heads,
-            head_dim: hidden / heads,
+            head_dim,
         })
     }
 
@@ -25,6 +36,7 @@ impl Attention {
         x: &Tensor,
         mask: Option<&Tensor>,
         rope: &Rope,
+        score_budget: usize,
     ) -> Result<Tensor, Error> {
         let (batch, len, hidden) = x.dims3()?;
         // Split the packed projection into dense [batch, head, token, channel] tensors.
@@ -39,23 +51,27 @@ impl Attention {
                 .transpose(1, 2)?
                 .contiguous()
         };
-        let q = rope
-            .apply(&split(0)?)?
-            .affine((self.head_dim as f64).sqrt().recip(), 0.0)?;
+        let q = rope.apply(&split(0)?)?;
         let k = rope.apply(&split(1)?)?.transpose(2, 3)?;
         let v = split(2)?;
         drop(packed);
-        let context = attend(&q, &k, &v, mask)?;
+        let context = attend(&q, &k, &v, mask, score_budget)?;
         self.output
             .forward(&context.transpose(1, 2)?.reshape((batch, len, hidden))?)
     }
 }
 
-fn attend(q: &Tensor, k: &Tensor, v: &Tensor, mask: Option<&Tensor>) -> Result<Tensor, Error> {
+fn attend(
+    q: &Tensor,
+    k: &Tensor,
+    v: &Tensor,
+    mask: Option<&Tensor>,
+    score_budget: usize,
+) -> Result<Tensor, Error> {
     let (batch, heads, len, _) = q.dims4()?;
     // Bound the temporary score matrix even for a single full-context input.
     // Typical short batches use one batched matmul per attention operation.
-    let rows = (16 * 1024 * 1024 / (batch * heads * len)).max(1);
+    let rows = (score_budget / (batch * heads * len)).max(1);
     let forward = |q: &Tensor| {
         let mut scores = q.matmul(k)?;
         if let Some(mask) = mask {

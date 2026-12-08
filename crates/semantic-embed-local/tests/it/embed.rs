@@ -1,6 +1,6 @@
 use semantic_embed_local::{
     EmbedError, EmbedOptions, InputType, LoadOptions, TextEmbedder, TruncationPolicy, l2_normalize,
-    testing::{TinyGte, TinyRope},
+    testing::{TinyGte, TinyRope, set_attention_score_budget},
 };
 
 use super::common::{EMBED, close};
@@ -28,8 +28,13 @@ fn embeddings_preserve_input_order_and_are_invariant_to_padding_and_prefix() {
     let single = TextEmbedder::from_files(&EMBED, &plain, &LoadOptions::default()).unwrap();
     let reference = texts.map(|text| single.embed(&[text], &opts).unwrap().vectors.remove(0));
     // The full batch contains mixed lengths. The tight budget splits it into several batches.
-    for (files, budget) in [(&plain, 128), (&plain, 10), (&prefixed, 128)] {
-        let model = TextEmbedder::from_files(
+    for (files, budget, score_budget) in [
+        (&plain, 128, None),
+        (&plain, 10, None),
+        (&prefixed, 128, None),
+        (&plain, 128, Some(288)),
+    ] {
+        let mut model = TextEmbedder::from_files(
             &EMBED,
             files,
             &LoadOptions {
@@ -38,6 +43,10 @@ fn embeddings_preserve_input_order_and_are_invariant_to_padding_and_prefix() {
             },
         )
         .unwrap();
+        if let Some(scores) = score_budget {
+            // The four 9-token rows and four heads give two query rows per block.
+            set_attention_score_budget(&mut model, scores);
+        }
         let embeddings = model.embed(&texts, &opts).unwrap();
         assert_eq!(embeddings.tokens, [3, 9, 2, 4]);
         assert!(embeddings.truncated.is_empty());
@@ -47,6 +56,19 @@ fn embeddings_preserve_input_order_and_are_invariant_to_padding_and_prefix() {
             close(vector, expected);
             let norm = vector.iter().map(|x| x * x).sum::<f32>();
             assert!((norm - 1.0).abs() <= 1e-5);
+        }
+
+        let encoded = model
+            .tokenizer()
+            .encode(&texts, opts.input_type, opts.truncation)
+            .unwrap();
+        let direct = model.embed_encoded(&encoded, None);
+        if encoded.len() * 9 > model.info().max_batch_tokens {
+            assert!(matches!(direct, Err(EmbedError::InvalidInput(_))));
+        } else {
+            for (vector, expected) in direct.unwrap().iter().zip(&reference) {
+                close(vector, expected);
+            }
         }
     }
     assert!(
@@ -86,6 +108,22 @@ fn embedding_reports_truncation_and_normalizes_the_mrl_prefix() {
             },
         )
         .unwrap();
+    let encoded = model
+        .tokenizer()
+        .encode(&docs, opts.input_type, opts.truncation)
+        .unwrap();
+    let direct = model.embed_encoded(&encoded, Some(8)).unwrap();
+    for (vector, expected) in direct.iter().zip(&reduced.vectors) {
+        close(vector, expected);
+    }
+    let overlong = semantic_embed_local::Encoded {
+        ids: vec![0; model.tokenizer().max_tokens() + 1],
+        truncated: false,
+    };
+    assert!(matches!(
+        model.embed_encoded(&[overlong], None),
+        Err(EmbedError::InvalidInput(_))
+    ));
     assert_eq!(full.tokens, [4, 5, 5]);
     assert_eq!(full.truncated, [1]);
     assert_eq!(reduced.tokens, full.tokens);

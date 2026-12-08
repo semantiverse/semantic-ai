@@ -10,7 +10,7 @@ use tokenizers::{
     processors::template::TemplateProcessing,
 };
 
-use crate::{EmbedError, ModelFiles, config_error};
+use crate::{EmbedError, ModelFiles, TextEmbedder, config_error};
 
 #[derive(Clone, Copy, Debug, Default)]
 pub enum TinyHead {
@@ -199,4 +199,9 @@ fn weights(tiny: TinyGte) -> Result<HashMap<String, Tensor>, candle_core::Error>
         add("classifier.bias".into(), &[1], 0.0, f32)?;
     }
     Ok(tensors)
+}
+
+/// Overrides the attention score budget to exercise query blocking with small inputs.
+pub fn set_attention_score_budget(embedder: &mut TextEmbedder, scores: usize) {
+    embedder.runtime.attention_score_budget = scores;
 }

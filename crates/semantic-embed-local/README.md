@@ -45,6 +45,14 @@ indices of truncated inputs. Use `TruncationPolicy::Error` to reject inputs
 that exceed the active context. `info()` reports the effective embedding
 limit, and `tokenizer()` can count tokens before truncation.
 
+For services with their own scheduler, tokenize with the loaded model's
+`tokenizer()`, group items with `plan_batches`, and call `embed_encoded` or
+`score_encoded` once per planned batch. These methods return results in batch
+order. Embedding limits are in `info()`, and reranker limits are available
+through `batch_limits()`. Both default to a 4,096 padded-token budget, which
+can be set with `LoadOptions::max_batch_tokens`. A single input above that
+budget can run alone within the tokenizer's context limit.
+
 Inference is synchronous. In an async service, run calls on blocking threads
 behind a process-wide semaphore to serialize forwards across models. Candle
 reads `CANDLE_NUM_THREADS` and `RAYON_NUM_THREADS` when initializing its CPU

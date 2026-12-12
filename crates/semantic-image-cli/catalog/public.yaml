@@ -75,7 +75,59 @@ files:
       revision: da2d32b1aaaa62fdba496e3d1bec856cc94238c3
     size_gb: 0.23
 
+  moss-te:
+    # MOSS-Image's text encoder, Qwen3.5-9B (Comfy-Org repackage, int8 ConvRot; converted once
+    # to a Q8_0 GGUF of the language model on first use). The bf16 file loads too.
+    kind: text_encoder
+    hf:
+      repo: Comfy-Org/MOSS-Image
+      path: text_encoders/qwen3.5_9b_int8_convrot.safetensors
+      revision: 2929efe3cdd506c0a430bcfca70a9a8d805cc095
+    local_names: [qwen3.5_9b_int8_convrot.safetensors, qwen3.5_9b_bf16.safetensors]
+    size_gb: 9.75
+  moss-vae:
+    # The FLUX.2 VAE with the small decoder (the official pipeline's and the ComfyUI
+    # template's); the full `flux2-vae.safetensors` loads too.
+    kind: vae
+    hf:
+      repo: Comfy-Org/MOSS-Image
+      path: vae/flux2-vae_small.safetensors
+      revision: 2929efe3cdd506c0a430bcfca70a9a8d805cc095
+    local_names: [flux2-vae_small.safetensors, flux2-vae.safetensors]
+    size_gb: 0.25
+  moss-tokenizer:
+    # The Qwen3.5 tokenizer of MOSS-Image's text encoder.
+    kind: tokenizer
+    hf:
+      repo: OpenMOSS-Team/MOSS-Image-Base
+      path: tokenizer/tokenizer.json
+      revision: 85975793d8b3d432f1b6e27f352abaa4c2a4c0d3
+    local_names: [qwen3.5_tokenizer.json, moss_image_tokenizer.json]
+    size_gb: 0.02
+
   # LoRAs.
+  moss-turbo-lora:
+    # akhaliq/MOSS-Image-SFT-4-steps v2.0 (Apache-2.0): a 4-step distillation of MOSS-Image
+    # SFT (euler / simple / 4 steps / cfg 1, strength 1; "also works on Base"). Applied
+    # unmerged on the Q8_0 DiT.
+    kind: lora
+    hf:
+      repo: akhaliq/MOSS-Image-SFT-4-steps
+      path: moss_image_sft_4step_v2.0.safetensors
+      revision: 2ded95c37a029360245926fe72e475e30039bbfb
+    size_gb: 1.19
+  moss-hades8-lora:
+    # HaDeS MOSS Turbo 8-step SFT v1.0 (Civitai model 3038322; HaDeS MOSS Suite, Apache-2.0):
+    # a rank-2 DMD distillation of MOSS-Image SFT on blocks 24-41 (kohya keys, fused qkv).
+    # 8 Euler / simple steps, cfg 1, shift 5, strength 1. Applied unmerged (rank <= 16).
+    kind: lora
+    civitai:
+      model: 3038322
+      version: 3486082
+      file: 3394079
+      name: HaDeS-MOSS-Turbo-8steps-sft-v1.0.safetensors
+      sha256: C2E454FD1B5D9AE38EECBF5A8E58403528424B89616E9AA66437B81992AFC555
+    size_gb: 0.004
   anima-turbo-lora:
     # The official Anima Turbo LoRA v0.2 (CircleStone Labs; Civitai model 2560840).
     kind: lora
@@ -111,6 +163,12 @@ prompts:
   illustrij-a1: >-
     score_9, score_8_up, score_7_up, 1girl, solo, adult woman, witch hat, long coat, city
     street at night, neon lights, looking at viewer
+  # MOSS-Image follows long natural-language descriptions; quoted text is rendered.
+  moss: >-
+    A wide view of a small corner cafe on a rainy evening, warm light spilling from the
+    window onto the wet pavement. A chalkboard by the door reads "FRESH BREAD DAILY" in
+    hand-lettered white chalk. A woman in a yellow raincoat holds a paper cup and looks
+    through the glass, natural skin texture, shot on a 35mm camera.
   illustrij-tinker: >-
     score_9, masterpiece, high_quality, highres, 1girl, standing, wall, dappled light, semi
     smile, oversized varsity jacket, messy short bob
@@ -175,6 +233,40 @@ modes:
     scheduler: simple
     negative: anima
     prompt_prefix: "masterpiece, best quality, score_7, "
+  moss-quality:
+    # The ComfyUI MOSS-Image template: 25 ER-SDE / simple steps at cfg 2.5, block 22 skipped
+    # in the unconditional pass for the first half (SkipLayerGuidanceDiTSimple).
+    name: quality
+    description: >-
+      25 ER-SDE / simple steps at cfg 2.5 with skip-layer guidance on the negative branch
+      (block 22, first half), 1024² (the ComfyUI template; guidance doubles the work per step).
+    steps: 25
+    cfg: 2.5
+    sampler: er_sde
+    scheduler: simple
+    uncond_skip: { layers: [22], start: 0.0, end: 0.5 }
+  moss-turbo:
+    # The SFT 4-step LoRA's own settings.
+    name: turbo
+    description: >-
+      The MOSS-Image SFT 4-step LoRA v2.0 applied at load: 4 Euler / simple steps at cfg 1,
+      1024² (trained for exactly this; 6–8 steps above 1 MP). Approximate on finetunes.
+    steps: 4
+    cfg: 1.0
+    sampler: euler
+    scheduler: simple
+    loras: [{ file: moss-turbo-lora, strength: 1.0 }]
+  moss-hades8:
+    # The HaDeS 8-step SFT LoRA's own settings.
+    name: hades8
+    description: >-
+      The HaDeS MOSS Turbo 8-step SFT LoRA (rank 2, unmerged): 8 Euler / simple steps at
+      cfg 1, 1024² (~2x the 4-step turbo's time; no negative prompt). For SFT.
+    steps: 8
+    cfg: 1.0
+    sampler: euler
+    scheduler: simple
+    loras: [{ file: moss-hades8-lora, strength: 1.0 }]
   anima-lora-turbo:
     # Any Anima model with the official Turbo LoRA merged at load.
     name: turbo
@@ -191,6 +283,7 @@ modes:
 families:
   krea2: { modes: [krea2-quality, krea2-fast], prompt: krea2 }
   anima: { modes: [anima-quality, anima-lora-turbo], prompt: anima }
+  moss: { modes: [moss-quality, moss-turbo], prompt: moss }
 
 # The models, in listing order. A model's first mode is its default.
 models:
@@ -328,6 +421,41 @@ models:
         negative: anima
       - { base: anima-lora-turbo, size: [720, 1280] }
     prompt: illustrij-tinker
+
+  - id: moss
+    name: MOSS-Image SFT
+    description: >-
+      MOSS-Image SFT (OpenMOSS, 5B, Apache-2.0; int8 ConvRot from the Comfy-Org repackage,
+      converted once to Q8_0). Natural-language prompts, accurate in-image text, long prompts.
+      Needs the 9B Qwen3.5 text encoder (9.75 GB download).
+    family: moss
+    dit:
+      kind: dit
+      hf:
+        repo: Comfy-Org/MOSS-Image
+        path: diffusion_models/moss_image_sft_int8_convrot.safetensors
+        revision: 2929efe3cdd506c0a430bcfca70a9a8d805cc095
+      local_names: [moss_image_sft_int8_convrot.safetensors, moss_image_sft_bf16.safetensors]
+      size_gb: 5.41
+    modes: [moss-quality, moss-hades8, moss-turbo]
+    prompt: moss
+
+  - id: moss-base
+    name: MOSS-Image Base
+    description: >-
+      MOSS-Image Base (OpenMOSS, 5B, Apache-2.0; int8 ConvRot, converted once to Q8_0), the
+      undistilled model for finetuning; SFT is the better generator.
+    family: moss
+    dit:
+      kind: dit
+      hf:
+        repo: Comfy-Org/MOSS-Image
+        path: diffusion_models/moss_image_base_int8_convrot.safetensors
+        revision: 2929efe3cdd506c0a430bcfca70a9a8d805cc095
+      local_names: [moss_image_base_int8_convrot.safetensors, moss_image_base_bf16.safetensors]
+      size_gb: 5.41
+    modes: [moss-quality]
+    prompt: moss
 
 # Super-resolution upscalers (Real-ESRGAN, BSD-3-Clause weights), the default of each factor
 # first. The files are the official weights as safetensors with the official key names (the

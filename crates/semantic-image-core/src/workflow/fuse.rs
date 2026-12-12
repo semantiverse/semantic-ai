@@ -71,6 +71,8 @@ struct ModelChain {
     reference: Option<RefAdapterRef>,
     /// The oracle's `Krea2OstrisEditModelPatch` was in the chain.
     oracle_patch: bool,
+    /// `SkipLayerGuidanceDiTSimple` in the chain.
+    uncond_skip: Option<crate::schedule::UncondSkip>,
 }
 
 /// The positive conditioning of a sampler.
@@ -246,6 +248,7 @@ impl<'a> Fuser<'a> {
         let mut shift: Option<(f64, &TypedNode)> = None;
         let mut reference = None;
         let mut oracle_patch = false;
+        let mut uncond_skip: Option<(crate::schedule::UncondSkip, &TypedNode)> = None;
         let dit = loop {
             self.use_node(n);
             match n.class.as_str() {
@@ -333,6 +336,43 @@ impl<'a> Fuser<'a> {
                     oracle_patch = true;
                     n = self.need(n, "model")?.0;
                 }
+                "SkipLayerGuidanceDiTSimple" => {
+                    if uncond_skip.is_some() {
+                        self.unsupported(n, None, "a second SkipLayerGuidanceDiTSimple");
+                        return Err(());
+                    }
+                    let layers = |s: &str| -> Vec<usize> {
+                        s.split(|c: char| !c.is_ascii_digit())
+                            .filter(|t| !t.is_empty())
+                            .filter_map(|t| t.parse().ok())
+                            .collect()
+                    };
+                    let double = layers(n.str("double_layers"));
+                    let single = layers(n.str("single_layers"));
+                    if !double.is_empty() {
+                        self.bad_value(
+                            n,
+                            "double_layers",
+                            "the supported models have no double blocks; leave double_layers \
+                             empty",
+                        );
+                    }
+                    let (start, end) = (n.f64("start_percent"), n.f64("end_percent"));
+                    if !(0.0..=1.0).contains(&start) || !(0.0..=1.0).contains(&end) || start > end {
+                        self.bad_value(n, "end_percent", "need 0 <= start <= end <= 1");
+                    }
+                    if !single.is_empty() {
+                        uncond_skip = Some((
+                            crate::schedule::UncondSkip {
+                                layers: single,
+                                start,
+                                end,
+                            },
+                            n,
+                        ));
+                    }
+                    n = self.need(n, "model")?.0;
+                }
                 other => {
                     let hint = super::registry::unsupported_hint(other);
                     let mut d = n.diag(
@@ -349,22 +389,33 @@ impl<'a> Fuser<'a> {
         };
         let family = self.r.family(&dit.as_input());
         if let Some((_, node)) = shift {
-            let want = match node.class.as_str() {
-                "ModelSamplingFlux" => ModelFamily::Krea2,
-                _ => ModelFamily::Anima,
-            };
+            // ModelSamplingFlux is Krea 2's; ModelSamplingAuraFlow (discrete flow, multiplier
+            // 1) is Anima's and MOSS-Image's.
+            let flux = node.class == "ModelSamplingFlux";
             if let Some(f) = family
-                && f != want
+                && flux != (f == ModelFamily::Krea2)
             {
+                let want = match flux {
+                    true => "Krea2",
+                    false => "Anima or Moss",
+                };
                 let m = format!(
-                    "{} is for {want:?}, but the diffusion model is {f:?}",
+                    "{} is for {want}, but the diffusion model is {f:?}",
                     node.class
                 );
                 self.err(node.diag(Code::FamilyMismatch, m).hint(match f {
                     ModelFamily::Krea2 => "use ModelSamplingFlux",
-                    ModelFamily::Anima => "use ModelSamplingAuraFlow",
+                    ModelFamily::Anima | ModelFamily::Moss => "use ModelSamplingAuraFlow",
                 }));
             }
+        }
+        if let Some((_, node)) = &uncond_skip
+            && let Some(f) = family
+            && f != ModelFamily::Moss
+        {
+            let m =
+                format!("SkipLayerGuidanceDiTSimple is supported for MOSS-Image only, not {f:?}");
+            self.err(node.diag(Code::FamilyMismatch, m));
         }
         loras_rev.reverse();
         Ok(ModelChain {
@@ -373,6 +424,7 @@ impl<'a> Fuser<'a> {
             shift: shift.map(|(s, _)| s),
             reference,
             oracle_patch,
+            uncond_skip: uncond_skip.map(|(s, _)| s),
         })
     }
 
@@ -874,7 +926,7 @@ impl<'a> Fuser<'a> {
             }
         }
         match source.class.as_str() {
-            "EmptySD3LatentImage" | "EmptyLatentImage" => {
+            "EmptySD3LatentImage" | "EmptyLatentImage" | "EmptyFlux2LatentImage" => {
                 let size =
                     self.check_size(source, "width", source.i64("width"), source.i64("height"))?;
                 let n = source.i64("batch_size");
@@ -1183,6 +1235,7 @@ impl<'a> Fuser<'a> {
             capture_terminal: self.opts.capture_terminal,
             cache: self.opts.step_cache,
             cfg_until: self.opts.cfg_until,
+            uncond_skip: chain.uncond_skip.clone(),
         };
         let set_reference = chain.reference.clone();
         self.model = Some(chain.clone());

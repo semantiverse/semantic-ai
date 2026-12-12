@@ -550,7 +550,7 @@ fn rms_norm(x: &Tensor, w: &Tensor, eps: f32) -> Result<Tensor> {
 }
 
 /// A linear layer's weights after the CPU-side work of loading.
-enum Prepared {
+pub(crate) enum Prepared {
     /// GGUF-quantized: read straight to the device by the weight source.
     Stored,
     /// Quantized on the CPU, with an f32 bias.
@@ -563,7 +563,11 @@ enum Prepared {
 /// and F8_E4M3 (dequantized with `weight_scale` / `scale_weight`) weights follow `dense`. The
 /// CPU work (fp8 decoding, quantization) of several layers can run in parallel; only
 /// [`upload_linear`] touches the device.
-fn prepare_linear(src: &dyn WeightSource, name: &str, dense: DenseWeights) -> Result<Prepared> {
+pub(crate) fn prepare_linear(
+    src: &dyn WeightSource,
+    name: &str,
+    dense: DenseWeights,
+) -> Result<Prepared> {
     let weight = format!("{name}.weight");
     if src.is_quantized(&weight) {
         return Ok(Prepared::Stored);
@@ -604,7 +608,7 @@ fn prepare_linear(src: &dyn WeightSource, name: &str, dense: DenseWeights) -> Re
     })
 }
 
-fn upload_linear(
+pub(crate) fn upload_linear(
     src: &dyn WeightSource,
     name: &str,
     prepared: Prepared,

@@ -224,6 +224,9 @@ pub struct GenerateRequest {
     /// `ceil(cfg_until * steps)` steps and evaluate only the conditional branch after that
     /// (one model call per step instead of two). `None` guides every step.
     pub cfg_until: Option<f32>,
+    /// Skip-layer guidance on the negative branch (MOSS-Image's default: block 22 for the
+    /// first half of the sampling; ComfyUI `SkipLayerGuidanceDiTSimple`). Only with cfg != 1.
+    pub uncond_skip: Option<crate::model::UncondSkip>,
     /// Upscale each decoded image with a super-resolution model (Real-ESRGAN), as a stage of
     /// its own after the VAE decoder. The output is `factor` times the requested size.
     pub upscale: Option<crate::upscale::Upscale>,
@@ -254,6 +257,7 @@ impl Default for GenerateRequest {
             capture_terminal: false,
             cache: None,
             cfg_until: None,
+            uncond_skip: None,
             upscale: None,
         }
     }
@@ -652,7 +656,7 @@ pub fn detect_family(dit: &std::path::Path) -> Result<semantic_image_core::gguf_
         .map(|d| d.family)
         .ok_or_else(|| {
             Error::unsupported(format!(
-                "{} is not a known diffusion model (neither Krea 2 nor Anima)",
+                "{} is not a known diffusion model (not Krea 2, Anima or MOSS-Image)",
                 dit.display()
             ))
         })
@@ -670,6 +674,7 @@ pub fn loader_for(paths: ModelPaths) -> Result<Box<dyn ModelLoader + Send>> {
     Ok(match detect_family(&paths.dit)? {
         ModelFamily::Krea2 => Box::new(Krea2Loader::new(paths)?),
         ModelFamily::Anima => Box::new(crate::anima::AnimaLoader::new(paths)?),
+        ModelFamily::Moss => Box::new(crate::moss::MossLoader::new(paths)?),
     })
 }
 
@@ -969,18 +974,69 @@ const WAN21_LATENT_RGB: [[f32; 3]; 16] = [
 ];
 const WAN21_LATENT_RGB_BIAS: [f32; 3] = [-0.1835, -0.0868, -0.3360];
 
-/// A cheap preview of latents `[1, 16, h, w]` (model space) as an `w x h` RGB image, like
-/// ComfyUI's `Latent2RGBPreviewer`: the projection runs on the latents' device; only the
-/// `3 x h x w` result is copied back. `None` for other latent formats.
+/// ComfyUI `latent_formats.Flux2.latent_rgb_factors` (+ bias): RGB from the 32 unpatchified
+/// channels of MOSS-Image's (BatchNorm-normalized) sampler space.
+const FLUX2_LATENT_RGB: [[f32; 3]; 32] = [
+    [0.0058, 0.0113, 0.0073],
+    [0.0495, 0.0443, 0.0836],
+    [-0.0099, 0.0096, 0.0644],
+    [0.2144, 0.3009, 0.3652],
+    [0.0166, -0.0039, -0.0054],
+    [0.0157, 0.0103, -0.0160],
+    [-0.0398, 0.0902, -0.0235],
+    [-0.0052, 0.0095, 0.0109],
+    [-0.3527, -0.2712, -0.1666],
+    [-0.0301, -0.0356, -0.0180],
+    [-0.0107, 0.0078, 0.0013],
+    [0.0746, 0.0090, -0.0941],
+    [0.0156, 0.0169, 0.0070],
+    [-0.0034, -0.0040, -0.0114],
+    [0.0032, 0.0181, 0.0080],
+    [-0.0939, -0.0008, 0.0186],
+    [0.0018, 0.0043, 0.0104],
+    [0.0284, 0.0056, -0.0127],
+    [-0.0024, -0.0022, -0.0030],
+    [0.1207, -0.0026, 0.0065],
+    [0.0128, 0.0101, 0.0142],
+    [0.0137, -0.0072, -0.0007],
+    [0.0095, 0.0092, -0.0059],
+    [0.0000, -0.0077, -0.0049],
+    [-0.0465, -0.0204, -0.0312],
+    [0.0095, 0.0012, -0.0066],
+    [0.0290, -0.0034, 0.0025],
+    [0.0220, 0.0169, -0.0048],
+    [-0.0332, -0.0457, -0.0468],
+    [-0.0085, 0.0389, 0.0609],
+    [-0.0076, 0.0003, -0.0043],
+    [-0.0111, -0.0460, -0.0614],
+];
+const FLUX2_LATENT_RGB_BIAS: [f32; 3] = [-0.0329, -0.0718, -0.0851];
+
+/// A cheap preview of latents (model space) as an RGB image, like ComfyUI's
+/// `Latent2RGBPreviewer`: Wan 2.1 `[1, 16, h, w]` gives `w x h`, FLUX.2 `[1, 128, h, w]`
+/// (MOSS-Image) `2w x 2h`. The projection runs on the latents' device; only the RGB result is
+/// copied back. `None` for other latent formats.
 pub fn latent_preview(x0: &Tensor) -> Result<Option<RgbImage>> {
     let (_, c, h, w) = x0.dims4()?;
-    if c != WAN21_LATENT_RGB.len() {
-        return Ok(None);
-    }
+    let (x0, table, bias): (Tensor, &[[f32; 3]], &[f32; 3]) = match c {
+        16 => (x0.clone(), &WAN21_LATENT_RGB, &WAN21_LATENT_RGB_BIAS),
+        // FLUX.2 (MOSS-Image): unpatchify `[128, h, w]` to `[32, 2h, 2w]` first (ComfyUI
+        // `latent_rgb_factors_reshape`).
+        128 => (
+            x0.i(0..1)?
+                .reshape((1, 32, 2, 2, h, w))?
+                .permute((0, 1, 4, 2, 5, 3))?
+                .reshape((1, 32, 2 * h, 2 * w))?,
+            &FLUX2_LATENT_RGB,
+            &FLUX2_LATENT_RGB_BIAS,
+        ),
+        _ => return Ok(None),
+    };
+    let (_, c, h, w) = x0.dims4()?;
     let device = x0.device();
-    let factors: Vec<f32> = WAN21_LATENT_RGB.iter().flatten().copied().collect();
+    let factors: Vec<f32> = table.iter().flatten().copied().collect();
     let factors = Tensor::from_vec(factors, (c, 3), device)?;
-    let bias = Tensor::from_slice(&WAN21_LATENT_RGB_BIAS, (1, 3), device)?;
+    let bias = Tensor::from_slice(bias, (1, 3), device)?;
     let pixels = x0
         .i(0)?
         .to_dtype(DType::F32)?
@@ -1581,6 +1637,7 @@ impl GenerateRequest {
                 .upscale
                 .as_ref()
                 .map(|u| UpscaleDesc { factor: u.factor }),
+            uncond_skip: self.uncond_skip.clone(),
             count,
             options: JobOptions {
                 terminal: self.terminal,
@@ -1640,6 +1697,16 @@ mod tests {
         let x0 = Tensor::from_vec(v, (1, 16, 3, 5), &Device::Cpu).unwrap();
         let brighter = latent_preview(&x0).unwrap().unwrap();
         assert!(brighter.data[..3].iter().zip(&expected).all(|(a, b)| a > b));
+        // MOSS-Image: 128 channels preview at twice the latent size.
+        let x0 = Tensor::zeros((1, 128, 3, 5), DType::F32, &Device::Cpu).unwrap();
+        let rgb = latent_preview(&x0).unwrap().unwrap();
+        assert_eq!((rgb.width, rgb.height), (10, 6));
+        // Channel 3 of the 32 (factors ~0.21, 0.30, 0.37) is patch channels 12..16.
+        let mut v = vec![0f32; 128 * 15];
+        v[12 * 15..16 * 15].fill(1.0);
+        let x0 = Tensor::from_vec(v, (1, 128, 3, 5), &Device::Cpu).unwrap();
+        let brighter = latent_preview(&x0).unwrap().unwrap();
+        assert!(brighter.data.iter().zip(&rgb.data).all(|(a, b)| a > b));
         // Other latent formats get no preview.
         let x = Tensor::zeros((1, 4, 2, 2), DType::F32, &Device::Cpu).unwrap();
         assert!(latent_preview(&x).unwrap().is_none());

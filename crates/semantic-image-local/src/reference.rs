@@ -167,6 +167,27 @@ impl VisionFeatures {
         tensor_bytes(&self.embeds) + self.deepstack.iter().map(tensor_bytes).sum::<usize>()
     }
 
+    /// Device bytes the tensors keep alive ([`crate::memory::held_bytes`]).
+    pub fn held_bytes(&self) -> usize {
+        use crate::memory::held_bytes;
+        held_bytes(&self.embeds) + self.deepstack.iter().map(held_bytes).sum::<usize>()
+    }
+
+    /// The same features in storage of exactly their size ([`crate::memory::compact`]), for
+    /// the cache.
+    pub fn compact(&self) -> Result<Self> {
+        use crate::memory::compact;
+        Ok(Self {
+            embeds: compact(&self.embeds)?,
+            deepstack: self
+                .deepstack
+                .iter()
+                .map(compact)
+                .collect::<candle_core::Result<_>>()?,
+            grid: self.grid,
+        })
+    }
+
     pub fn to_device(&self, device: &candle_core::Device) -> Result<Self> {
         Ok(Self {
             embeds: self.embeds.to_device(device)?,
@@ -204,7 +225,8 @@ impl fmt::Debug for RefKv {
 }
 
 impl RefKv {
-    /// Wraps the denoiser's K/V; `bytes` is what it holds in memory (for the cache budget).
+    /// Wraps the denoiser's K/V; `bytes` is the device memory it keeps alive (for the cache
+    /// budget; see [`crate::memory::held_bytes`]).
     pub fn new<T: Any + Send + Sync>(value: T, bytes: usize) -> Self {
         Self {
             value: Arc::new(value),
@@ -257,10 +279,13 @@ pub enum Cached {
 }
 
 impl Cached {
+    /// The device memory the value keeps alive, what the budget counts: the backing buffers,
+    /// not just the tensors' own bytes. Producers compact values before inserting them
+    /// ([`crate::memory::compact`]), so the two agree.
     pub fn bytes(&self) -> usize {
         match self {
-            Self::Latent(t) => tensor_bytes(t),
-            Self::Vision(v) => v.bytes(),
+            Self::Latent(t) => crate::memory::held_bytes(t),
+            Self::Vision(v) => v.held_bytes(),
             Self::Kv(kv) => kv.bytes(),
         }
     }
@@ -505,6 +530,25 @@ mod tests {
         // Re-inserting replaces without double counting.
         cache.insert(key(1), latent(50));
         assert_eq!(cache.stats().bytes, 600);
+    }
+
+    /// The budget counts the storage a value holds: a view into a larger tensor holds its
+    /// parent until compacted.
+    #[test]
+    fn cache_counts_held_bytes() {
+        let parent = Tensor::arange(0f32, 100., &Device::Cpu).unwrap();
+        let view = parent.narrow(0, 10, 10).unwrap();
+        drop(parent);
+        assert_eq!(Cached::Latent(view.clone()).bytes(), 400);
+        let compact = crate::memory::compact(&view).unwrap();
+        assert_eq!(Cached::Latent(compact.clone()).bytes(), 40);
+        assert_eq!(
+            compact.to_vec1::<f32>().unwrap(),
+            view.to_vec1::<f32>().unwrap()
+        );
+        let cache = RefCache::new(1000, Duration::from_secs(60));
+        cache.insert(key(1), Cached::Latent(compact));
+        assert_eq!(cache.stats().bytes, 40);
     }
 
     #[test]

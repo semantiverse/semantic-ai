@@ -112,9 +112,10 @@ struct ConvertArgs {
     /// The safetensors checkpoint (a path or a file name in the models directory).
     model: String,
 
-    /// Quantization of the transformer blocks' linear weights.
-    #[arg(long, value_enum, default_value_t = DitQuant::Q4_0)]
-    dit_quant: DitQuant,
+    /// Quantization of the transformer blocks' linear weights (default: the model's, Q4_0 for
+    /// Krea 2, Q8_0 for MOSS-Image).
+    #[arg(long, value_enum)]
+    dit_quant: Option<DitQuant>,
 }
 
 #[derive(Args)]
@@ -346,6 +347,11 @@ struct GenerateArgs {
     #[arg(long)]
     cfg_until: Option<f32>,
 
+    /// Turn off the preset's skip-layer guidance on the negative branch (MOSS-Image modes skip
+    /// block 22 in the unconditional pass for the first half of the steps).
+    #[arg(long)]
+    no_uncond_skip: bool,
+
     /// Step caching: never reuse the cache in the first this-many steps.
     #[arg(long, default_value_t = 2, requires = "cache")]
     cache_warmup: usize,
@@ -426,9 +432,10 @@ struct ModelArgs {
     vae_tile: Option<u32>,
 
     /// Quantization of a safetensors diffusion model (bf16, fp8_scaled, int8 ConvRot), which
-    /// is converted once to a GGUF before loading.
-    #[arg(long, value_enum, default_value_t = DitQuant::Q4_0)]
-    dit_quant: DitQuant,
+    /// is converted once to a GGUF before loading (default: the model's, Q4_0 for Krea 2,
+    /// Q8_0 for MOSS-Image).
+    #[arg(long, value_enum)]
+    dit_quant: Option<DitQuant>,
 
     /// Do not cache converted diffusion models (convert into a temporary file on every
     /// start). The cache is ~/Library/Caches/semantic-image/converted on macOS,
@@ -457,6 +464,31 @@ pub(crate) fn find_tokenizer(
         }
     }
     presets::tokenizer().obtain(models_dir, download)
+}
+
+/// The tokenizer for a family's text encoder. MOSS-Image's Qwen3.5 vocabulary differs from
+/// Qwen3-VL's, so only its own names count: `<te stem>.tokenizer.json` /
+/// `<te stem>_tokenizer.json` next to the file, else the catalog's `moss-tokenizer`.
+pub(crate) fn find_tokenizer_for(
+    family: ModelFamily,
+    te: &Path,
+    models_dir: Option<&Path>,
+    download: bool,
+) -> Result<PathBuf> {
+    if family != ModelFamily::Moss {
+        return find_tokenizer(te, models_dir, download);
+    }
+    if let Some(dir) = te.parent() {
+        let stem = te.file_stem().unwrap_or_default().to_string_lossy();
+        let names = [
+            format!("{stem}.tokenizer.json"),
+            format!("{stem}_tokenizer.json"),
+        ];
+        if let Some(found) = names.iter().map(|n| dir.join(n)).find(|p| p.is_file()) {
+            return Ok(found);
+        }
+    }
+    presets::moss_tokenizer().obtain(models_dir, download)
 }
 
 /// The family of the diffusion model a preset runs: that of `--dit` if it can be read, else
@@ -488,7 +520,7 @@ fn convert(args: &ConvertArgs, models_dir: Option<&Path>) -> Result<()> {
     use semantic_image_local::convert::{ConvertOptions, resolve_diffusion_model};
     let path = presets::user_file(&args.model, Kind::Dit, models_dir)?;
     let opts = ConvertOptions {
-        quant: args.dit_quant.ggml(),
+        quant: args.dit_quant.map(DitQuant::ggml),
         ..Default::default()
     };
     let t = Instant::now();
@@ -554,12 +586,20 @@ impl ModelArgs {
         if self.te.is_none() && missing(&te_file) {
             files.push(te_file);
         }
-        if family == ModelFamily::Anima {
-            for f in [presets::tokenizer(), presets::t5_tokenizer()] {
-                if missing(&f) {
-                    files.push(f);
+        match family {
+            ModelFamily::Anima => {
+                for f in [presets::tokenizer(), presets::t5_tokenizer()] {
+                    if missing(&f) {
+                        files.push(f);
+                    }
                 }
             }
+            ModelFamily::Moss => {
+                if self.tokenizer.is_none() && missing(&presets::moss_tokenizer()) {
+                    files.push(presets::moss_tokenizer());
+                }
+            }
+            ModelFamily::Krea2 => {}
         }
         if !self.no_preset_loras {
             files.extend(preset.loras.iter().map(|(l, _)| *l).filter(|l| missing(l)));
@@ -567,11 +607,12 @@ impl ModelArgs {
         if let Some(r) = &preset.reference {
             files.extend([r.adapter, r.vision].into_iter().filter(|f| missing(f)));
         }
-        if self.vae.is_none() && missing(&presets::vae()) {
-            files.push(presets::vae());
+        if self.vae.is_none() && missing(&presets::vae_for(family)) {
+            files.push(presets::vae_for(family));
         }
         // A safetensors text encoder without a tokenizer anywhere.
         if self.tokenizer.is_none()
+            && family != ModelFamily::Moss
             && let Some(te) = &self.te
             && let Ok(te) = presets::user_file(te, Kind::TextEncoder, models_dir)
             && !te.extension().is_some_and(|e| e == "gguf")
@@ -600,17 +641,26 @@ impl ModelArgs {
             models_dir,
             offline,
         )?;
-        let vae = resolve(self.vae.as_deref(), &presets::vae(), models_dir, offline)?;
-        let tokenizer = match (&self.tokenizer, te.extension().is_some_and(|e| e == "gguf")) {
+        let vae = resolve(
+            self.vae.as_deref(),
+            &presets::vae_for(family),
+            models_dir,
+            offline,
+        )?;
+        let gguf = te.extension().is_some_and(|e| e == "gguf");
+        let tokenizer = match (&self.tokenizer, gguf) {
             (Some(t), _) => Some(presets::user_file(t, Kind::Tokenizer, models_dir)?),
-            (None, true) => None,
             // A tokenizer is a small model file: fetched even when the models themselves must
             // not be (the server), unless --offline.
+            _ if family == ModelFamily::Moss => {
+                Some(find_tokenizer_for(family, &te, models_dir, !self.offline)?)
+            }
+            (None, true) => None,
             (None, false) => Some(find_tokenizer(&te, models_dir, !self.offline)?),
         };
         let t5_tokenizer = match family {
             ModelFamily::Anima => Some(presets::t5_tokenizer().obtain(models_dir, !self.offline)?),
-            ModelFamily::Krea2 => None,
+            ModelFamily::Krea2 | ModelFamily::Moss => None,
         };
         let mut loras = Vec::new();
         if !self.no_preset_loras {
@@ -659,6 +709,7 @@ impl ModelArgs {
         match family {
             ModelFamily::Krea2 => self.te_quant.file(),
             ModelFamily::Anima => presets::anima_te(),
+            ModelFamily::Moss => presets::moss_te(),
         }
     }
 
@@ -670,7 +721,7 @@ impl ModelArgs {
         opts.keep_loaded = keep_loaded;
         opts.vae_tile = self.vae_tile;
         opts.max_prompt_tokens = self.max_prompt_tokens.max(1);
-        opts.dit_convert.quant = self.dit_quant.ggml();
+        opts.dit_convert.quant = self.dit_quant.map(DitQuant::ggml);
         opts.memory_headroom =
             (self.memory_headroom_gb > 0.0).then_some((self.memory_headroom_gb * 1e9) as u64);
         if self.no_convert_cache {
@@ -847,6 +898,10 @@ fn models(models_dir: Option<&Path>) -> Result<()> {
         "\nAnima text encoder:\n  {}",
         status_line(&presets::anima_te(), models_dir)
     );
+    println!(
+        "\nMOSS-Image text encoder:\n  {}",
+        status_line(&presets::moss_te(), models_dir)
+    );
     println!("\nupscalers (--upscale 2x|4x, --upscaler ID):");
     for u in presets::upscalers() {
         let default = match presets::default_upscaler(u.scale).map(|d| d.id) == Some(u.id) {
@@ -857,11 +912,16 @@ fn models(models_dir: Option<&Path>) -> Result<()> {
         println!("    {}", status_line(&u.file, models_dir));
     }
     println!(
-        "\ntokenizers:\n  {}\n  {}",
+        "\ntokenizers:\n  {}\n  {}\n  {}",
         status_line(&presets::tokenizer(), models_dir),
-        status_line(&presets::t5_tokenizer(), models_dir)
+        status_line(&presets::t5_tokenizer(), models_dir),
+        status_line(&presets::moss_tokenizer(), models_dir)
     );
-    println!("\nVAE:\n  {}", status_line(&presets::vae(), models_dir));
+    println!(
+        "\nVAE:\n  {}\n  {}",
+        status_line(&presets::vae(), models_dir),
+        status_line(&presets::vae_for(ModelFamily::Moss), models_dir)
+    );
     Ok(())
 }
 
@@ -883,8 +943,9 @@ fn download(args: &DownloadArgs, models_dir: Option<&Path>) -> Result<()> {
             presets::tokenizer(),
             presets::t5_tokenizer(),
         ]),
+        ModelFamily::Moss => files.extend([presets::moss_te(), presets::moss_tokenizer()]),
     }
-    files.push(presets::vae());
+    files.push(presets::vae_for(preset.family));
     for file in files {
         let path = file.obtain(models_dir, true)?;
         println!("{:<16} {}", file.kind.label(), path.display());
@@ -1000,6 +1061,10 @@ fn request(args: &GenerateArgs, preset: &presets::Preset) -> Result<GenerateRequ
         steps,
         cfg: args.cfg.unwrap_or(preset.cfg),
         cfg_until: args.cfg_until.or(preset.cfg_until),
+        uncond_skip: preset
+            .uncond_skip
+            .filter(|_| !args.no_uncond_skip)
+            .map(presets::UncondSkipCap::spec),
         seed: 0,
         sampler: match args.sampler {
             Some(SamplerArg::ErSde) => SamplerKind::ErSde,

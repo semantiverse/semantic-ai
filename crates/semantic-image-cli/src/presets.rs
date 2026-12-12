@@ -105,6 +105,8 @@ pub struct Preset {
     pub negative: Option<&'static str>,
     /// Guidance truncation: guide only the first fraction of the steps (`GenerateRequest::cfg_until`).
     pub cfg_until: Option<f32>,
+    /// Skip-layer guidance on the negative branch (MOSS-Image; `GenerateRequest::uncond_skip`).
+    pub uncond_skip: Option<UncondSkipCap>,
     /// Tags put in front of the prompt unless it already starts with them (always applied).
     pub prompt_prefix: Option<&'static str>,
     /// A short example prompt in the model's recommended style (offered by the UI when the
@@ -189,6 +191,7 @@ pub struct Mode {
     pub loras: &'static [(ModelFile, f32)],
     pub negative: Option<&'static str>,
     pub cfg_until: Option<f32>,
+    pub uncond_skip: Option<UncondSkipCap>,
     pub prompt_prefix: Option<&'static str>,
     /// An example prompt for this mode, instead of the model's.
     pub prompt: Option<&'static str>,
@@ -196,6 +199,26 @@ pub struct Mode {
     pub dit: Option<ModelFile>,
     /// Reference images, if this mode takes them.
     pub reference: Option<ReferenceCap>,
+}
+
+/// Skip-layer guidance on the negative branch: the uncond pass skips `layers` while the
+/// sampling progress is in `start..=end` (ComfyUI `SkipLayerGuidanceDiTSimple`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct UncondSkipCap {
+    pub layers: &'static [usize],
+    pub start: f64,
+    pub end: f64,
+}
+
+impl UncondSkipCap {
+    /// The engine's form.
+    pub fn spec(self) -> semantic_image_local::model::UncondSkip {
+        semantic_image_local::model::UncondSkip {
+            layers: self.layers.to_vec(),
+            start: self.start,
+            end: self.end,
+        }
+    }
 }
 
 /// The example prompt of a checkpoint found in the models directory, by family.
@@ -247,6 +270,7 @@ pub(crate) fn flatten(entries: &[ModelEntry], discovered: bool) -> Vec<Preset> {
                 height: m.height,
                 negative: m.negative,
                 cfg_until: m.cfg_until,
+                uncond_skip: m.uncond_skip,
                 prompt_prefix: m.prompt_prefix,
                 example_prompt: m.prompt.or(e.prompt),
                 multires: m.multires,
@@ -368,9 +392,27 @@ impl TeQuant {
     }
 }
 
-/// The VAE (catalog file `vae`).
+/// The VAE (catalog file `vae`): Krea 2's and Anima's Wan 2.1 / Qwen-Image VAE.
 pub fn vae() -> ModelFile {
     catalog().file("vae")
+}
+
+/// The VAE of a family: the FLUX.2 VAE (`moss-vae`) for MOSS-Image, else [`vae`].
+pub fn vae_for(family: ModelFamily) -> ModelFile {
+    match family {
+        ModelFamily::Moss => catalog().file("moss-vae"),
+        ModelFamily::Krea2 | ModelFamily::Anima => vae(),
+    }
+}
+
+/// MOSS-Image's text encoder, Qwen3.5-9B (catalog file `moss-te`).
+pub fn moss_te() -> ModelFile {
+    catalog().file("moss-te")
+}
+
+/// MOSS-Image's Qwen3.5 tokenizer (catalog file `moss-tokenizer`).
+pub fn moss_tokenizer() -> ModelFile {
+    catalog().file("moss-tokenizer")
 }
 
 /// Anima's text encoder, Qwen3-0.6B Base (catalog file `anima-te`).

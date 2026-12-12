@@ -16,6 +16,33 @@ pub const KREA2_SHIFT: f64 = 1.15;
 /// The time shift of Anima (`comfy/supported_models.py` `Anima.sampling_settings`).
 pub const ANIMA_SHIFT: f64 = 3.0;
 
+/// The time shift of MOSS-Image (discrete flow, multiplier 1).
+pub const MOSS_SHIFT: f64 = crate::config::moss::MOSS_SHIFT;
+
+/// Skip-layer guidance on the negative branch (ComfyUI `SkipLayerGuidanceDiTSimple`, the
+/// MOSS-Image default): while the step's sigma lies in
+/// `[percent_to_sigma(end), percent_to_sigma(start)]`, the unconditional evaluation runs
+/// without the given DiT blocks (zero-based), so guidance pushes away from a degraded
+/// prediction instead of the plain unconditional one. Only used with cfg != 1.
+#[derive(Debug, Clone, PartialEq)]
+pub struct UncondSkip {
+    pub layers: Vec<usize>,
+    /// Sampling progress in `[0, 1]` where skipping starts (0 = the first step).
+    pub start: f64,
+    /// Sampling progress in `[0, 1]` where skipping ends (MOSS template: 0.5).
+    pub end: f64,
+}
+
+impl UncondSkip {
+    /// The inclusive sigma range `(low, high)` in which the layers are skipped.
+    pub fn sigma_range(&self, sampling: &FluxSampling) -> (f64, f64) {
+        (
+            sampling.percent_to_sigma(self.end),
+            sampling.percent_to_sigma(self.start),
+        )
+    }
+}
+
 /// `time_snr_shift(alpha, t) = alpha t / (1 + (alpha - 1) t)` (ComfyUI
 /// `ModelSamplingDiscreteFlow`).
 pub fn time_snr_shift(alpha: f64, t: f64) -> f64 {

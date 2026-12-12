@@ -104,6 +104,8 @@ pub fn latents(
             .collect();
         let encoded = super::image::encode_pixels(encoder, opts, &pixels, progress, cancel)?;
         for (&i, latent) in missing.iter().zip(encoded) {
+            // Long-lived: out of the encoder's pooled scratch buffers (`memory::compact`).
+            let latent = crate::memory::compact(&latent)?;
             cache.insert(views.latent_keys[i], Cached::Latent(latent.clone()));
             cached[i] = Some(latent);
         }
@@ -129,7 +131,8 @@ pub fn vision(
     let t = Instant::now();
     for &i in &missing {
         cancel.check()?;
-        let f = tower.encode(&views.views[i].vision)?;
+        // Long-lived: out of the tower's pooled scratch buffers (`memory::compact`).
+        let f = tower.encode(&views.views[i].vision)?.compact()?;
         cache.insert(views.vision_keys[i], Cached::Vision(f.clone()));
         features[i] = Some(f);
     }

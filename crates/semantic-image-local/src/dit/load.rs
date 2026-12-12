@@ -28,9 +28,9 @@ fn bias(src: &dyn WeightSource, name: &str, device: &Device) -> Result<Option<Te
     src.contains(&b).then(|| param(src, &b, device)).transpose()
 }
 
-/// A linear layer of the DiT: candle's [`Linear`], or (Metal, opt-in) Q4_0 weights kept as raw
-/// bytes, unpacked to f16 per call into a pooled scratch buffer and multiplied with candle's
-/// dense f16 GEMM.
+/// A linear layer of the DiT: candle's [`Linear`], or (Metal, opt-in) Q4_0 or Q8_0 weights kept
+/// as raw bytes, unpacked to f16 per call into a pooled scratch buffer and multiplied with
+/// candle's dense f16 GEMM.
 #[derive(Debug, Clone)]
 pub enum DitLinear {
     Candle(Linear),
@@ -41,6 +41,18 @@ pub enum DitLinear {
         k: usize,
         bias: Option<Tensor>,
     },
+    Q8F16 {
+        /// The Q8_0 blocks, U8 `[n * k / 32 * 34]`.
+        raw: Tensor,
+        n: usize,
+        k: usize,
+        bias: Option<Tensor>,
+    },
+}
+
+/// The block formats [`DitLinear`] unpacks to f16 on Metal.
+fn unpacks_to_f16(dtype: &str) -> bool {
+    matches!(dtype, "Q4_0" | "Q8_0")
 }
 
 /// Rows per weight slab of a layer with input dim `k`: the largest power of two whose f16
@@ -51,7 +63,7 @@ pub fn slab_rows(k: usize) -> usize {
 }
 
 /// Whether [`linear_rows`] with these arguments yields a layer that supports
-/// [`DitLinear::weight_slab`]: Q4_0 on Metal with `gemm_f16`, or dense weights.
+/// [`DitLinear::weight_slab`]: Q4_0 or Q8_0 on Metal with `gemm_f16`, or dense weights.
 pub fn slabbable(src: &dyn WeightSource, names: &[&str], gemm_f16: bool, device: &Device) -> bool {
     let metas: Vec<_> = names
         .iter()
@@ -66,7 +78,8 @@ pub fn slabbable(src: &dyn WeightSource, names: &[&str], gemm_f16: bool, device:
     let q4f16 = gemm_f16
         && cfg!(feature = "metal")
         && device.is_metal()
-        && metas.iter().all(|m| m.dtype == "Q4_0");
+        && metas.iter().all(|m| unpacks_to_f16(&m.dtype))
+        && metas.iter().all(|m| m.dtype == metas[0].dtype);
     !quantized || q4f16
 }
 
@@ -80,30 +93,41 @@ impl DitLinear {
                 candle_core::quantized::QMatMul::Tensor(t)
                 | candle_core::quantized::QMatMul::TensorF16(t) => Ok(t.dims2()?),
             },
-            Self::Q4F16 { n, k, .. } => Ok((*n, *k)),
+            Self::Q4F16 { n, k, .. } | Self::Q8F16 { n, k, .. } => Ok((*n, *k)),
         }
     }
 
-    /// Whether [`Self::weight_slab`] works (no bias; dense or f16-unpacked Q4_0).
+    /// Whether [`Self::weight_slab`] works (no bias; dense or f16-unpacked Q4_0/Q8_0).
     pub fn has_slabs(&self) -> bool {
         matches!(
             self,
-            Self::Candle(Linear::Dense(_, None)) | Self::Q4F16 { bias: None, .. }
+            Self::Candle(Linear::Dense(_, None))
+                | Self::Q4F16 { bias: None, .. }
+                | Self::Q8F16 { bias: None, .. }
         )
     }
 
+    /// The raw blocks, `(n, k)`, the bias and whether the format is Q8_0 (else Q4_0), of an
+    /// f16-unpacked layer.
+    #[cfg(feature = "metal")]
+    fn packed(&self) -> Option<(&Tensor, usize, usize, &Option<Tensor>, bool)> {
+        match self {
+            Self::Q4F16 { raw, n, k, bias } => Some((raw, *n, *k, bias, false)),
+            Self::Q8F16 { raw, n, k, bias } => Some((raw, *n, *k, bias, true)),
+            Self::Candle(_) => None,
+        }
+    }
+
     /// Weight rows `start..start + rows` as a dense `[rows, in]` matrix in the layer's compute
-    /// dtype (f16 for [`Self::Q4F16`]), for callers that tile the output features themselves.
+    /// dtype (f16 for [`Self::Q4F16`]/[`Self::Q8F16`]), for callers that tile the output
+    /// features themselves.
     pub fn weight_slab(&self, start: usize, rows: usize) -> Result<Tensor> {
         match self {
             Self::Candle(Linear::Dense(w, None)) => Ok(w.narrow(0, start, rows)?),
             #[cfg(feature = "metal")]
-            Self::Q4F16 {
-                raw, k, bias: None, ..
-            } => {
-                let row_bytes = k / 32 * 18;
-                let r = raw.narrow(0, start * row_bytes, rows * row_bytes)?;
-                Ok(super::metal::unpack_q4_0(&r, rows, *k)?)
+            Self::Q4F16 { bias: None, .. } | Self::Q8F16 { bias: None, .. } => {
+                let (raw, _, k, _, q8) = self.packed().expect("packed variant");
+                unpack_rows(raw, k, q8, start, rows)
             }
             _ => Err(Error::unsupported("weight slabs of this linear layer")),
         }
@@ -114,13 +138,14 @@ impl DitLinear {
         Ok(self.forward_native(x)?.to_dtype(x.dtype())?)
     }
 
-    /// Output in the layer's natural dtype: f16 for [`Self::Q4F16`], else that of `x`.
+    /// Output in the layer's natural dtype: f16 for [`Self::Q4F16`]/[`Self::Q8F16`], else that
+    /// of `x`.
     pub fn forward_native(&self, x: &Tensor) -> Result<Tensor> {
         match self {
             Self::Candle(l) => l.forward(x),
             #[cfg(feature = "metal")]
-            Self::Q4F16 { raw, n, k, bias } => {
-                let (n, k) = (*n, *k);
+            Self::Q4F16 { .. } | Self::Q8F16 { .. } => {
+                let (raw, n, k, bias, q8) = self.packed().expect("packed variant");
                 let mut dims = x.dims().to_vec();
                 dims.pop();
                 dims.push(n);
@@ -131,15 +156,13 @@ impl DitLinear {
                 let chunk = (UNPACK_ELEMS / k).max(1);
                 let chunk = 1 << chunk.ilog2();
                 let y = if n <= chunk {
-                    let w = super::metal::unpack_q4_0(raw, n, k)?;
+                    let w = unpack_rows(raw, k, q8, 0, n)?;
                     x2.matmul(&w.t()?)?
                 } else {
-                    let row_bytes = k / 32 * 18;
                     let mut parts = Vec::with_capacity(n.div_ceil(chunk));
                     for start in (0..n).step_by(chunk) {
                         let rows = chunk.min(n - start);
-                        let r = raw.narrow(0, start * row_bytes, rows * row_bytes)?;
-                        let w = super::metal::unpack_q4_0(&r, rows, k)?;
+                        let w = unpack_rows(raw, k, q8, start, rows)?;
                         parts.push(x2.matmul(&w.t()?)?);
                     }
                     Tensor::cat(&parts, 1)?
@@ -151,9 +174,23 @@ impl DitLinear {
                 })
             }
             #[cfg(not(feature = "metal"))]
-            Self::Q4F16 { .. } => Err(Error::unsupported("Q4F16 linear without metal")),
+            Self::Q4F16 { .. } | Self::Q8F16 { .. } => {
+                Err(Error::unsupported("f16-unpacked linear without metal"))
+            }
         }
     }
+}
+
+/// Rows `start..start + rows` of raw Q4_0 (`q8` false) or Q8_0 blocks of a weight with input
+/// dim `k`, unpacked to f16 `[rows, k]`.
+#[cfg(feature = "metal")]
+fn unpack_rows(raw: &Tensor, k: usize, q8: bool, start: usize, rows: usize) -> Result<Tensor> {
+    let row_bytes = k / 32 * if q8 { 34 } else { 18 };
+    let r = raw.narrow(0, start * row_bytes, rows * row_bytes)?;
+    Ok(match q8 {
+        true => super::metal::unpack_q8_0(&r, rows, k)?,
+        false => super::metal::unpack_q4_0(&r, rows, k)?,
+    })
 }
 
 /// The largest f16 weight block [`DitLinear::Q4F16`] unpacks at once (32 Mi elements, 64 MiB).
@@ -252,8 +289,9 @@ pub fn linear_rows(
         return Ok(DitLinear::Candle(Linear::dense(w, bias)?));
     }
 
-    // [`DitLinear::Q4F16`] for Q4_0 weights on Metal.
-    let f16 = gemm_f16 && cfg!(feature = "metal") && device.is_metal() && metas[0].dtype == "Q4_0";
+    // [`DitLinear::Q4F16`]/[`DitLinear::Q8F16`] for Q4_0/Q8_0 weights on Metal.
+    let f16 =
+        gemm_f16 && cfg!(feature = "metal") && device.is_metal() && unpacks_to_f16(&metas[0].dtype);
     if names.len() == 1 && perm.is_none() && !f16 {
         let q = src.qtensor(&weights[0], device)?;
         return Ok(DitLinear::Candle(Linear::from_qtensor(q, bias)?));
@@ -300,11 +338,11 @@ pub fn linear_rows(
             None => raw,
         };
         if f16 {
-            return Ok(DitLinear::Q4F16 {
-                raw: Tensor::from_slice(data, data.len(), device)?,
-                n: rows,
-                k: cols,
-                bias,
+            let raw = Tensor::from_slice(data, data.len(), device)?;
+            let (n, k) = (rows, cols);
+            return Ok(match dtype {
+                GgmlDType::Q8_0 => DitLinear::Q8F16 { raw, n, k, bias },
+                _ => DitLinear::Q4F16 { raw, n, k, bias },
             });
         }
         let storage = QStorage::from_data(Cow::Borrowed(data), device, dtype)?;

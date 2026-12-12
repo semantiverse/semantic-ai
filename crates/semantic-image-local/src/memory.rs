@@ -2,7 +2,7 @@
 //! back to the system. Used for memory admission before each heavy stage (so a job fails with a
 //! clear error instead of pushing a 16 GB machine into swap) and for reporting.
 
-use candle_core::Device;
+use candle_core::{Device, Tensor};
 
 /// A snapshot of memory, in bytes. Fields are `None` where the platform cannot tell.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -68,6 +68,108 @@ fn metal_sizes(device: &Device) -> (Option<u64>, Option<u64>) {
 #[cfg(not(feature = "metal"))]
 fn metal_sizes(_: &Device) -> (Option<u64>, Option<u64>) {
     (None, None)
+}
+
+/// Device bytes that keep `t` alive: on Metal the length of its whole buffer (candle's pool
+/// rounds sizes up to a power of two and hands out the smallest *free* pooled buffer that
+/// fits, so a 2 MB tensor can hold a 64 MiB scratch buffer), on the CPU its whole storage (a
+/// view holds its parent).
+pub fn held_bytes(t: &Tensor) -> usize {
+    let (storage, _) = t.storage_and_layout();
+    match &*storage {
+        #[cfg(feature = "metal")]
+        candle_core::Storage::Metal(m) => m.buffer().length(),
+        candle_core::Storage::Cpu(c) => {
+            cpu_len(c).unwrap_or(t.elem_count()) * t.dtype().size_in_bytes()
+        }
+        #[allow(unreachable_patterns)]
+        _ => t.elem_count() * t.dtype().size_in_bytes(),
+    }
+}
+
+/// A copy of `t` in storage of exactly its size, for long-lived tensors (cache entries).
+///
+/// Metal: candle's pool cannot give that. It rounds every request up to a power of two and
+/// reuses the smallest free pooled buffer that fits, so a small tensor created after big
+/// scratch tensors were freed lands in (and pins) one of their buffers; `Tensor::copy` shares
+/// the buffer (`MetalStorage::try_clone` clones the `Arc`). So the copy goes to a buffer of
+/// exactly `t`'s bytes from `MetalDevice::new_private_buffer`, outside the pool. It is taken
+/// out of the device's residency set right away: the set retains what it holds and only
+/// pooled buffers are ever removed again. Buffers bound to an encoder are made resident by
+/// Metal regardless, and in-flight command buffers retain them, so the buffer is freed with
+/// its last tensor. A tensor that already fills its buffer exactly is returned as is.
+///
+/// Elsewhere (CPU): the allocations are exact already; a view into a larger tensor is copied
+/// into a fresh contiguous tensor so it no longer holds its parent.
+///
+/// The copy is only enqueued; the source buffer stays valid until the copy has run (Metal
+/// executes in order, and the pool never frees a buffer before a synchronize).
+pub fn compact(t: &Tensor) -> candle_core::Result<Tensor> {
+    #[cfg(feature = "metal")]
+    if t.device().is_metal() {
+        return compact_metal(t);
+    }
+    let (storage, layout) = t.storage_and_layout();
+    let exact = layout.is_contiguous()
+        && layout.start_offset() == 0
+        && match &*storage {
+            // Contiguous from offset 0: exact unless the storage holds more elements.
+            candle_core::Storage::Cpu(c) => cpu_len(c) == Some(t.elem_count()),
+            _ => true,
+        };
+    drop(storage);
+    if exact {
+        Ok(t.clone())
+    } else {
+        t.force_contiguous()
+    }
+}
+
+/// The element count of a CPU storage, for the common dtypes.
+fn cpu_len(c: &candle_core::CpuStorage) -> Option<usize> {
+    use candle_core::CpuStorage as S;
+    Some(match c {
+        S::U8(v) => v.len(),
+        S::U32(v) => v.len(),
+        S::I16(v) => v.len(),
+        S::I32(v) => v.len(),
+        S::I64(v) => v.len(),
+        S::BF16(v) => v.len(),
+        S::F16(v) => v.len(),
+        S::F32(v) => v.len(),
+        S::F64(v) => v.len(),
+        _ => return None,
+    })
+}
+
+#[cfg(feature = "metal")]
+fn compact_metal(t: &Tensor) -> candle_core::Result<Tensor> {
+    use candle_core::backend::BackendStorage as _;
+    use candle_core::{MetalStorage, Storage};
+    let (storage, layout) = t.storage_and_layout();
+    let Storage::Metal(src) = &*storage else {
+        unreachable!("checked by the caller")
+    };
+    let (n, dtype) = (t.elem_count(), t.dtype());
+    let bytes = n * dtype.size_in_bytes();
+    if n == 0
+        || (layout.is_contiguous() && layout.start_offset() == 0 && src.buffer().length() == bytes)
+    {
+        drop(storage);
+        return Ok(t.clone());
+    }
+    let device = src.device().clone();
+    let buffer = device.new_private_buffer(n, dtype, "compact")?;
+    device.unregister_buffers([&*buffer]);
+    let mut dst = MetalStorage::new(buffer, device, n, dtype);
+    src.copy_strided_src(&mut dst, 0, layout)?;
+    drop(storage);
+    Ok(Tensor::from_storage(
+        Storage::Metal(dst),
+        t.shape().clone(),
+        candle_core::op::BackpropOp::none(),
+        false,
+    ))
 }
 
 /// Waits for the device's queued work and drops its unused pooled buffers, then returns freed
@@ -321,6 +423,91 @@ mod tests {
             assert!(a > 0 && a <= t && f > 0 && f < t, "{s:?}");
         }
         release_host_memory();
+    }
+
+    /// A small tensor created after a big scratch tensor was freed lands in the scratch
+    /// buffer (candle's pool); compacting moves it to an exact-size buffer, and the scratch
+    /// buffer is released at the next synchronize. Metal only; run on the Mac with
+    /// `--features metal -- --ignored` (`scripts/mac/ref_mem_validate.sh`).
+    #[cfg(feature = "metal")]
+    #[test]
+    #[ignore = "Metal memory measurement (scripts/mac/ref_mem_validate.sh)"]
+    fn compact_releases_pooled_scratch_on_metal() {
+        let dev = Device::new_metal(0).unwrap();
+        let Device::Metal(m) = &dev else {
+            unreachable!()
+        };
+        let allocated = || m.metal_device().current_allocated_size();
+        dev.synchronize().unwrap();
+        let base = allocated();
+        // A K/V-sized source, [1, 576, 12, 128] f32, then 64 MiB of scratch, freed but still
+        // pooled (the private pool, like every op's output).
+        let src = Tensor::randn(0f32, 1., (1, 576, 12, 128), &dev).unwrap();
+        let scratch = Tensor::randn(0f32, 1., (16usize << 20,), &dev).unwrap();
+        drop(scratch);
+        // The f16 K/V (1.77 MB) takes the smallest free pooled buffer: the scratch one.
+        let small = src.to_dtype(candle_core::DType::F16).unwrap();
+        drop(src);
+        let bytes = small.elem_count() * 2;
+        let pinned = held_bytes(&small);
+        println!("small {bytes} B, held {pinned} B before compaction");
+        assert_eq!(
+            pinned,
+            64 << 20,
+            "the pool's choice (find_available_buffer)"
+        );
+        let compacted = compact(&small).unwrap();
+        assert_eq!(held_bytes(&compacted), bytes);
+        let same = (&compacted - &small)
+            .unwrap()
+            .abs()
+            .unwrap()
+            .to_dtype(candle_core::DType::F32)
+            .unwrap()
+            .max_all()
+            .unwrap()
+            .to_scalar::<f32>()
+            .unwrap();
+        assert_eq!(same, 0.0);
+        drop(small);
+        dev.synchronize().unwrap();
+        let after = allocated();
+        println!(
+            "metal allocated: base {base}, after compaction + sync {after} (+{} B)",
+            after.saturating_sub(base)
+        );
+        // Only the exact-size copy is left (page rounding aside), not the 64 MiB scratch.
+        assert!(after < base + 4 * bytes, "{base} -> {after}");
+        assert_eq!(
+            compact(&compacted)
+                .unwrap()
+                .storage_and_layout()
+                .1
+                .start_offset(),
+            0
+        );
+        drop(compacted);
+        dev.synchronize().unwrap();
+        println!("after dropping the copy: {}", allocated());
+    }
+
+    /// CPU: a view holding a larger parent is copied out; an exact tensor is kept as is.
+    #[test]
+    fn compact_on_cpu() {
+        let parent = Tensor::arange(0f32, 64., &Device::Cpu).unwrap();
+        let exact = compact(&parent).unwrap();
+        // Kept as is: the same storage (one lock).
+        assert!(std::ptr::eq(
+            &*exact.storage_and_layout().0,
+            &*parent.storage_and_layout().0
+        ));
+        assert_eq!(held_bytes(&parent), 256);
+        let view = parent.reshape((8, 8)).unwrap().narrow(1, 2, 3).unwrap();
+        assert_eq!(held_bytes(&view), 256);
+        let c = compact(&view).unwrap();
+        assert!(c.is_contiguous() && c.storage_and_layout().1.start_offset() == 0);
+        assert_eq!(held_bytes(&c), 24 * 4);
+        assert_eq!(c.to_vec2::<f32>().unwrap(), view.to_vec2::<f32>().unwrap());
     }
 
     #[cfg(unix)]

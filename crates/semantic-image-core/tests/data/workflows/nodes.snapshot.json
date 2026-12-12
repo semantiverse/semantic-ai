@@ -92,6 +92,36 @@
     },
     {
       "category": "latent",
+      "class": "EmptyFlux2LatentImage",
+      "doc": "As EmptySD3LatentImage (MOSS-Image's latent; the latent shape follows the model).",
+      "inputs": [
+        {
+          "default": 1024,
+          "name": "width",
+          "required": true,
+          "type": "INT"
+        },
+        {
+          "default": 1024,
+          "name": "height",
+          "required": true,
+          "type": "INT"
+        },
+        {
+          "default": 1,
+          "name": "batch_size",
+          "required": true,
+          "type": "INT"
+        }
+      ],
+      "native": false,
+      "output_node": false,
+      "outputs": [
+        "LATENT"
+      ]
+    },
+    {
+      "category": "latent",
       "class": "EmptyLatentImage",
       "doc": "As EmptySD3LatentImage.",
       "inputs": [
@@ -1043,6 +1073,47 @@
       "native": false,
       "output_node": true,
       "outputs": []
+    },
+    {
+      "category": "model",
+      "class": "SkipLayerGuidanceDiTSimple",
+      "doc": "Skip-layer guidance on the negative branch (MOSS-Image only): the unconditional pass skips the `single_layers` blocks between start and end percent of the sampling. `double_layers` must be empty.",
+      "inputs": [
+        {
+          "name": "model",
+          "required": true,
+          "type": "MODEL"
+        },
+        {
+          "default": "7, 8, 9",
+          "name": "double_layers",
+          "required": true,
+          "type": "STRING"
+        },
+        {
+          "default": "7, 8, 9",
+          "name": "single_layers",
+          "required": true,
+          "type": "STRING"
+        },
+        {
+          "default": 0.0,
+          "name": "start_percent",
+          "required": true,
+          "type": "FLOAT"
+        },
+        {
+          "default": 1.0,
+          "name": "end_percent",
+          "required": true,
+          "type": "FLOAT"
+        }
+      ],
+      "native": false,
+      "output_node": false,
+      "outputs": [
+        "MODEL"
+      ]
     },
     {
       "category": "reference",

@@ -21,9 +21,13 @@ impl Resolver for TestResolver {
         }
     }
     fn family(&self, dit: &str) -> Option<ModelFamily> {
-        Some(match dit.to_lowercase().contains("anima") {
-            true => ModelFamily::Anima,
-            false => ModelFamily::Krea2,
+        let dit = dit.to_lowercase();
+        Some(if dit.contains("anima") {
+            ModelFamily::Anima
+        } else if dit.contains("moss") {
+            ModelFamily::Moss
+        } else {
+            ModelFamily::Krea2
         })
     }
     fn is_reference_adapter(&self, lora: &str) -> bool {
@@ -587,6 +591,7 @@ fn reid_native_and_oracle_shapes_fuse_alike() {
         }),
         joint_refs: None,
         upscale: None,
+        uncond_skip: None,
         count: 1,
         options: JobOptions::default(),
     };
@@ -685,6 +690,7 @@ fn base_job() -> JobDescription {
         references: None,
         joint_refs: None,
         upscale: None,
+        uncond_skip: None,
         count: 1,
         options: JobOptions::default(),
     }
@@ -1005,4 +1011,63 @@ fn missing_files_are_reported() {
     let d = resolve_files(&mut ops, &TestResolver);
     assert!(d.has(Code::MissingFile));
     assert!(d.to_string().contains("searched models/"), "{d}");
+}
+
+/// MOSS-Image: the built graph carries the uncond skip-layer guidance as
+/// `SkipLayerGuidanceDiTSimple`, the FLUX.2 empty latent and CLIP type `moss_image`, and
+/// fusing it gives the request back; skip-layer guidance on Krea 2 is refused.
+#[test]
+fn moss_uncond_skip_round_trip() {
+    let skip = crate::schedule::UncondSkip {
+        layers: vec![22],
+        start: 0.0,
+        end: 0.5,
+    };
+    let job = JobDescription {
+        cfg: 2.5,
+        steps: 25,
+        shift: Some(5.0),
+        uncond_skip: Some(skip.clone()),
+        ..base_job()
+    };
+    let set = ModelSetRef {
+        dit: FileRef::Name("/m/moss_image_sft_int8_convrot.safetensors".into()),
+        te: FileRef::Name("/m/qwen3.5_9b_int8_convrot.safetensors".into()),
+        vae: FileRef::Name("/m/flux2-vae_small.safetensors".into()),
+        ..base_set()
+    };
+    let g = build::request_graph(&job, &set, Some(ModelFamily::Moss));
+    let class = |id: &str| g.node(id).map(|n| n.class.clone());
+    assert_eq!(
+        class(build::ids::LATENT).as_deref(),
+        Some("EmptyFlux2LatentImage")
+    );
+    assert_eq!(
+        class(build::ids::SKIP_LAYER_GUIDANCE).as_deref(),
+        Some("SkipLayerGuidanceDiTSimple")
+    );
+    assert_eq!(
+        g.node(build::ids::CLIP).unwrap().inputs.get("type"),
+        Some(&graph::Input::lit("moss_image"))
+    );
+    let (ops, _) = compile_ok(&g);
+    let s = spec(&ops);
+    assert_eq!(s.uncond_skip, Some(skip.clone()));
+    assert_eq!((s.cfg, s.shift), (2.5, Some(5.0)));
+
+    // Unguided: no skip-layer node (it would not do anything).
+    let g = build::request_graph(
+        &JobDescription {
+            cfg: 1.0,
+            ..job.clone()
+        },
+        &set,
+        Some(ModelFamily::Moss),
+    );
+    assert!(g.node(build::ids::SKIP_LAYER_GUIDANCE).is_none());
+    assert_eq!(spec(&compile_ok(&g).0).uncond_skip, None);
+
+    // Not for Krea 2.
+    let g = build::request_graph(&job, &base_set(), Some(ModelFamily::Krea2));
+    assert!(compile_err(&g).has(Code::FamilyMismatch));
 }

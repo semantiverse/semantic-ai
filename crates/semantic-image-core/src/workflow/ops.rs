@@ -269,6 +269,8 @@ pub struct SampleSpec {
     pub capture_terminal: bool,
     pub cache: Option<StepCache>,
     pub cfg_until: Option<f32>,
+    /// Skip-layer guidance on the negative branch (`SkipLayerGuidanceDiTSimple`, MOSS-Image).
+    pub uncond_skip: Option<crate::schedule::UncondSkip>,
 }
 
 impl SampleSpec {

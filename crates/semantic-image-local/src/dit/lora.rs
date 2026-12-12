@@ -184,7 +184,7 @@ pub fn targets(layers: usize, layerwise: usize, refiner: usize) -> Vec<String> {
 }
 
 /// `(stem, up key)` of a LoRA down-projection key.
-fn split_down_key(name: &str) -> Option<(&str, String)> {
+pub(crate) fn split_down_key(name: &str) -> Option<(&str, String)> {
     for (down, up) in [
         (".lora_A.weight", ".lora_B.weight"),
         (".lora_down.weight", ".lora_up.weight"),

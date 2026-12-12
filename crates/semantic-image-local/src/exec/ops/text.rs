@@ -17,18 +17,31 @@ pub fn encode(
 ) -> Result<(Cond, Option<Cond>)> {
     progress(Progress::Encoding);
     let t = Instant::now();
-    let cond = match views.is_empty() {
-        true => te.encode(prompt)?,
-        false => {
+    let (cond, uncond) = match (views.is_empty(), negative) {
+        // The prompt and the negative in one batch (one pass over the weights where the
+        // encoder supports it, e.g. MOSS-Image's 9B Qwen3.5).
+        (true, Some(n)) => {
+            let mut both = te.encode_batch(&[prompt, n])?.into_iter();
+            match (both.next(), both.next()) {
+                (Some(c), Some(u)) => (c, Some(u)),
+                _ => {
+                    return Err(crate::Error::invalid_input(
+                        "internal: the text encoder returned too few conditionings",
+                    ));
+                }
+            }
+        }
+        (true, None) => (te.encode(prompt)?, None),
+        (false, _) => {
             let device = opts.text_encoder_device();
             let views = views
                 .iter()
                 .map(|v| v.to_device(device))
                 .collect::<Result<Vec<_>>>()?;
-            te.encode_with_references(prompt, &views)?
+            let cond = te.encode_with_references(prompt, &views)?;
+            (cond, negative.map(|n| te.encode(n)).transpose()?)
         }
     };
-    let uncond = negative.map(|n| te.encode(n)).transpose()?;
     tracing::info!("prompt encoded in {:.1?}", t.elapsed());
     Ok((cond, uncond))
 }

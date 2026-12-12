@@ -1,8 +1,11 @@
-//! Converting Krea 2 safetensors checkpoints to a block-quantized GGUF, cached on disk.
+//! Converting safetensors checkpoints to a block-quantized GGUF, cached on disk.
 //!
 //! Dense Krea 2 checkpoints would need ~48 GB as f32, so safetensors files are re-quantized
 //! once into the layout of the native GGUF files (block linears quantized, everything else
-//! f32), which then loads like any GGUF. Supported source encodings, per tensor:
+//! f32), which then loads like any GGUF. The same applies to MOSS-Image DiTs (block linears
+//! Q8_0 by default, see `MOSS.md`) and to MOSS's Qwen3.5-9B text encoder (the language model
+//! only; [`resolve_text_encoder`]). Which tensors are quantized is the [`Layout`]'s choice,
+//! detected from the tensor names. Supported source encodings, per tensor:
 //!
 //! - BF16 / F16 / F32.
 //! - ComfyUI `float8_e4m3fn` ("fp8_scaled"): `W = f32(fp8) * weight_scale` (also the legacy
@@ -45,22 +48,96 @@ use crate::{Error, Result};
 /// Bumped whenever the conversion output changes, to invalidate cached files.
 const CONVERTER_VERSION: u32 = 1;
 
+/// Which model a checkpoint holds, and so which of its tensors are quantized.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Layout {
+    /// Krea 2 (and anything unrecognized): `blocks.*`, `txtfusion.layerwise_blocks.*`,
+    /// `txtfusion.refiner_blocks.*` linears.
+    Krea2,
+    /// MOSS-Image: the 42 `layers.*` linears and the text embedder's `blocks.*` linears.
+    Moss,
+    /// Qwen3.5 (MOSS-Image's text encoder): the language model's projections and the token
+    /// embedding; the vision tower, the MTP head and `lm_head` are dropped.
+    Qwen35Te,
+}
+
+impl Layout {
+    /// The layout of the tensors under `prefix` (names with the prefix stripped).
+    pub fn detect<'a>(names: impl IntoIterator<Item = &'a str>) -> Self {
+        let mut layout = Self::Krea2;
+        for n in names {
+            if n == "shared_block_modulation.weight" {
+                return Self::Moss;
+            }
+            if n.starts_with("layers.0.linear_attn.") {
+                layout = Self::Qwen35Te;
+            }
+        }
+        layout
+    }
+
+    /// The default quantization of the layout's linears: Q4_0 for Krea 2 (like the native
+    /// GGUF files), Q8_0 for MOSS (5 GB on 16 GB machines, near-lossless from int8) and its
+    /// text encoder.
+    pub fn default_quant(self) -> GgmlDType {
+        match self {
+            Self::Krea2 => GgmlDType::Q4_0,
+            Self::Moss | Self::Qwen35Te => GgmlDType::Q8_0,
+        }
+    }
+
+    /// Whether `name` (prefix stripped) is converted at all.
+    fn keeps(self, name: &str) -> bool {
+        match self {
+            // Constant buffers and ComfyUI runtime hints.
+            Self::Moss => name != "rope.bands" && !name.ends_with(".comfy_attention.config"),
+            Self::Krea2 => true,
+            Self::Qwen35Te => {
+                name == "embed_tokens.weight"
+                    || name == "norm.weight"
+                    || name.starts_with("layers.")
+            }
+        }
+    }
+
+    /// Whether `name` (prefix stripped) is a linear weight that is stored quantized.
+    fn quantized(self, name: &str, shape: &[usize]) -> bool {
+        if shape.len() != 2 || !name.ends_with(".weight") {
+            return false;
+        }
+        match self {
+            Self::Krea2 => {
+                name.starts_with("blocks.")
+                    || name.starts_with("txtfusion.layerwise_blocks.")
+                    || name.starts_with("txtfusion.refiner_blocks.")
+            }
+            Self::Moss => {
+                (name.starts_with("layers.") && name.contains(".proj."))
+                    || (name.starts_with("text_embedder.blocks.") && !name.contains("norm"))
+            }
+            // Norm weights are 1-D; `in_proj_a`/`in_proj_b` ([32, 4096]) quantize fine.
+            Self::Qwen35Te => name == "embed_tokens.weight" || name.starts_with("layers."),
+        }
+    }
+}
+
 /// GGUF data alignment (the format's default).
 const ALIGNMENT: usize = 32;
 
 /// How to re-quantize a safetensors checkpoint.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConvertOptions {
-    /// The type of the transformer blocks' linear weights: Q4_0 (default, like the native
-    /// GGUF files and the fastest on Metal), Q5_K or Q8_0. F32 keeps them unquantized (tests).
-    pub quant: GgmlDType,
+    /// The type of the transformer blocks' linear weights: Q4_0, Q5_K or Q8_0; F32 keeps them
+    /// unquantized (tests). `None`: the model's default ([`Layout::default_quant`]: Q4_0 for
+    /// Krea 2, Q8_0 for MOSS-Image).
+    pub quant: Option<GgmlDType>,
     pub cache: ConvertCache,
 }
 
 impl Default for ConvertOptions {
     fn default() -> Self {
         Self {
-            quant: GgmlDType::Q4_0,
+            quant: None,
             cache: ConvertCache::Default,
         }
     }
@@ -151,13 +228,59 @@ pub fn resolve_diffusion_model(path: &Path, opts: &ConvertOptions) -> Result<Res
     let src = SafetensorsWeights::open(path)?;
     let names: Vec<String> = src.list().into_iter().map(|m| m.name).collect();
     let det = detect_diffusion_model(names.iter().map(String::as_str))
-        .filter(|d| d.family == ModelFamily::Krea2)
+        .filter(|d| matches!(d.family, ModelFamily::Krea2 | ModelFamily::Moss))
         .ok_or_else(|| {
             Error::unsupported(format!(
-                "{} is not a known diffusion model (no Krea 2 tensors)",
+                "{} is not a known diffusion model (no Krea 2 or MOSS-Image tensors)",
                 path.display()
             ))
         })?;
+    resolve(path, src, &det.prefix, opts)
+}
+
+/// The GGUF to load for MOSS-Image's Qwen3.5 text encoder at `path`: `path` itself if it is a
+/// GGUF, else the language model of the safetensors file (ComfyUI
+/// `model.language_model.*`, or `language_model.*`) converted once: projections and the
+/// token embedding at [`ConvertOptions::quant`] (default Q8_0), the rest f32.
+pub fn resolve_text_encoder(path: &Path, opts: &ConvertOptions) -> Result<ResolvedModel> {
+    if !needs_conversion(path)? {
+        return Ok(ResolvedModel {
+            path: path.to_path_buf(),
+            temporary: false,
+            converted: false,
+        });
+    }
+    let src = SafetensorsWeights::open(path)?;
+    let prefix = src
+        .list()
+        .into_iter()
+        .find_map(|m| {
+            m.name
+                .strip_suffix("layers.0.input_layernorm.weight")
+                .map(str::to_string)
+        })
+        .filter(|p| src.contains(&format!("{p}layers.0.mlp.gate_proj.weight")))
+        .ok_or_else(|| {
+            Error::unsupported(format!(
+                "{} is not a Qwen3.5 text encoder (no language model layers)",
+                path.display()
+            ))
+        })?;
+    resolve(path, src, &prefix, opts)
+}
+
+fn resolve(
+    path: &Path,
+    src: SafetensorsWeights,
+    prefix: &str,
+    opts: &ConvertOptions,
+) -> Result<ResolvedModel> {
+    let layout = Layout::detect(
+        src.list()
+            .iter()
+            .filter_map(|m| m.name.strip_prefix(prefix)),
+    );
+    let quant = opts.quant.unwrap_or_else(|| layout.default_quant());
 
     let dir = match &opts.cache {
         ConvertCache::Default => Some(default_cache_dir().ok_or_else(|| {
@@ -170,9 +293,9 @@ pub fn resolve_diffusion_model(path: &Path, opts: &ConvertOptions) -> Result<Res
         let tmp = std::env::temp_dir().join(format!(
             "semantic-image-{}-{:016x}.gguf",
             std::process::id(),
-            cache_key(path, opts.quant)?
+            cache_key(path, quant)?
         ));
-        convert_checkpoint(&src, &det.prefix, &tmp, opts.quant)?;
+        convert_checkpoint(&src, prefix, &tmp, quant)?;
         return Ok(ResolvedModel {
             path: tmp,
             temporary: true,
@@ -195,8 +318,8 @@ pub fn resolve_diffusion_model(path: &Path, opts: &ConvertOptions) -> Result<Res
         .collect::<String>();
     let target = dir.join(format!(
         "{stem}.{:016x}.{}.gguf",
-        cache_key(path, opts.quant)?,
-        quant_name(opts.quant)
+        cache_key(path, quant)?,
+        quant_name(quant)
     ));
     if target.is_file() {
         tracing::info!(path = %target.display(), "using converted model from the cache");
@@ -208,7 +331,7 @@ pub fn resolve_diffusion_model(path: &Path, opts: &ConvertOptions) -> Result<Res
     }
     std::fs::create_dir_all(&dir)?;
     let partial = target.with_extension(format!("partial-{}", std::process::id()));
-    let result = convert_checkpoint(&src, &det.prefix, &partial, opts.quant)
+    let result = convert_checkpoint(&src, prefix, &partial, quant)
         .and_then(|_| Ok(std::fs::rename(&partial, &target)?));
     if result.is_err() {
         let _ = std::fs::remove_file(&partial);
@@ -339,16 +462,6 @@ const SIDE_TENSORS: [&str; 6] = [
     ".scale_input",
 ];
 
-/// Whether `name` (prefix stripped) is a linear weight inside a transformer block, which the
-/// native Krea 2 GGUF files store quantized.
-fn is_block_linear(name: &str, shape: &[usize]) -> bool {
-    shape.len() == 2
-        && name.ends_with(".weight")
-        && (name.starts_with("blocks.")
-            || name.starts_with("txtfusion.layerwise_blocks.")
-            || name.starts_with("txtfusion.refiner_blocks."))
-}
-
 /// The e2m1 values of the 16 fp4 codes.
 const E2M1: [f32; 16] = [
     0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0,
@@ -426,11 +539,16 @@ fn read_f32s(src: &SafetensorsWeights, name: &str) -> Result<Vec<f32>> {
 fn plan(src: &SafetensorsWeights, prefix: &str, quant: GgmlDType) -> Result<Vec<Plan>> {
     let metas = src.list();
     let all: HashMap<&str, _> = metas.iter().map(|m| (m.name.as_str(), m)).collect();
+    let layout = Layout::detect(metas.iter().filter_map(|m| m.name.strip_prefix(prefix)));
+    let is_block_linear = |name: &str, shape: &[usize]| layout.quantized(name, shape);
     let mut plans = Vec::new();
     for m in &metas {
         let Some(out_name) = m.name.strip_prefix(prefix) else {
             continue;
         };
+        if !layout.keeps(out_name) {
+            continue;
+        }
         if SIDE_TENSORS.iter().any(|s| m.name.ends_with(s)) || out_name == "scaled_fp8" {
             continue;
         }

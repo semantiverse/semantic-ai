@@ -193,29 +193,29 @@ fn latent_stats(config: &WanVaeConfig, device: &Device) -> Result<(Tensor, Tenso
 }
 
 /// Tiles per batch item of an `h x w` latent.
-fn tile_count(h: usize, w: usize, tiles: Option<(usize, usize)>) -> usize {
+pub(crate) fn tile_count(h: usize, w: usize, tiles: Option<(usize, usize)>) -> usize {
     tiles.map_or(1, |(t, o)| {
         tile_starts(h, t, o).len() * tile_starts(w, t, o).len()
     })
 }
 
 /// A network of the VAE (encoder or decoder).
-trait Network: Sized {
+pub(crate) trait Network: Sized {
     fn forward(&self, x: &Tensor, cx: Ctx) -> Result<Tensor>;
     fn to_dtype(&self, dtype: DType) -> Result<Self>;
 }
 
 /// Per-pass settings threaded through the layers.
 #[derive(Clone, Copy)]
-struct Ctx<'a> {
+pub(crate) struct Ctx<'a> {
     /// See [`WanVaeOptions::conv_chunk`].
-    chunk: usize,
-    prof: Option<&'a Profiler>,
+    pub(crate) chunk: usize,
+    pub(crate) prof: Option<&'a Profiler>,
 }
 
 impl Ctx<'_> {
     /// Records the time since the last mark under `label`, if profiling.
-    fn mark(&self, kind: &str, t: &Tensor) -> Result<()> {
+    pub(crate) fn mark(&self, kind: &str, t: &Tensor) -> Result<()> {
         match self.prof {
             Some(p) => {
                 let (_, c, h, w) = t.dims4()?;
@@ -237,7 +237,7 @@ pub struct Profile {
 }
 
 /// Wall-clock per layer, synchronizing the device at each mark.
-struct Profiler {
+pub(crate) struct Profiler {
     device: Device,
     state: Mutex<(std::time::Instant, Profile)>,
 }
@@ -282,14 +282,14 @@ impl Profiler {
 }
 
 /// Runs a network in the compute dtype, with the f32 fallback and the tiling plan.
-struct Runner<N> {
-    options: WanVaeOptions,
-    device: Device,
+pub(crate) struct Runner<N> {
+    pub(crate) options: WanVaeOptions,
+    pub(crate) device: Device,
     net: N,
 }
 
 impl<N: Network> Runner<N> {
-    fn new(net: N, options: WanVaeOptions, device: &Device) -> Self {
+    pub(crate) fn new(net: N, options: WanVaeOptions, device: &Device) -> Self {
         Self {
             options,
             device: device.clone(),
@@ -297,8 +297,12 @@ impl<N: Network> Runner<N> {
         }
     }
 
+    pub(crate) fn net(&self) -> &N {
+        &self.net
+    }
+
     /// `estimate(h, w, dtype)` is the activation memory of one pass over an `h x w` latent.
-    fn plan_tiles(
+    pub(crate) fn plan_tiles(
         &self,
         h: usize,
         w: usize,
@@ -328,7 +332,7 @@ impl<N: Network> Runner<N> {
 
     /// One pass over an f32 input, returning f32. A non-finite half-precision result is
     /// computed again in f32 if the options allow.
-    fn run(&self, x: &Tensor) -> Result<Tensor> {
+    pub(crate) fn run(&self, x: &Tensor) -> Result<Tensor> {
         let cx = Ctx {
             chunk: self.options.conv_chunk,
             prof: None,
@@ -346,7 +350,7 @@ impl<N: Network> Runner<N> {
     }
 
     /// One pass with every layer timed (the device is synchronized after each).
-    fn profile(&self, x: &Tensor) -> Result<Profile> {
+    pub(crate) fn profile(&self, x: &Tensor) -> Result<Profile> {
         let prof = Profiler::new(x.device())?;
         let cx = Ctx {
             chunk: self.options.conv_chunk,
@@ -488,14 +492,18 @@ pub(crate) fn tiled(
 // ------------------------------------------------------------------------------------------
 // The network.
 
-struct Loader<'a> {
+pub(crate) struct Loader<'a> {
     src: &'a dyn WeightSource,
-    device: &'a Device,
-    dtype: DType,
+    pub(crate) device: &'a Device,
+    pub(crate) dtype: DType,
 }
 
 impl<'a> Loader<'a> {
-    fn new(src: &'a dyn WeightSource, device: &'a Device, options: &WanVaeOptions) -> Result<Self> {
+    pub(crate) fn new(
+        src: &'a dyn WeightSource,
+        device: &'a Device,
+        options: &WanVaeOptions,
+    ) -> Result<Self> {
         if !matches!(options.dtype, DType::F32 | DType::F16 | DType::BF16) {
             return Err(Error::invalid_input(format!(
                 "the VAE computes in F32, F16 or BF16, not {:?}",
@@ -511,11 +519,11 @@ impl<'a> Loader<'a> {
 
     /// Reads on the CPU (BF16 is converted there, Metal may lack BF16) and moves to the
     /// device in the compute dtype.
-    fn raw(&self, name: &str) -> Result<Tensor> {
+    pub(crate) fn raw(&self, name: &str) -> Result<Tensor> {
         Ok(self.src.tensor(name, &Device::Cpu)?.to_dtype(DType::F32)?)
     }
 
-    fn finish(&self, t: Tensor) -> Result<Tensor> {
+    pub(crate) fn finish(&self, t: Tensor) -> Result<Tensor> {
         Ok(t.to_dtype(self.dtype)?
             .contiguous()?
             .to_device(self.device)?)
@@ -523,12 +531,12 @@ impl<'a> Loader<'a> {
 
     /// A conv: 5D causal weights reduce to their last temporal slice; 1x1 kernels become
     /// matrices; 3x3 kernels are converted to the Metal kernel's layout where it applies.
-    fn conv(&self, name: &str) -> Result<Conv> {
+    pub(crate) fn conv(&self, name: &str) -> Result<Conv> {
         self.conv_plain(name)?.prepare(self.device, self.dtype)
     }
 
     /// Like [`Self::conv`], but with the 3x3 weights in their plain OIHW layout.
-    fn conv_plain(&self, name: &str) -> Result<Conv> {
+    pub(crate) fn conv_plain(&self, name: &str) -> Result<Conv> {
         let mut w = self.raw(&format!("{name}.weight"))?;
         if w.rank() == 5 {
             let kt = w.dim(2)?;
@@ -573,7 +581,7 @@ impl<'a> Loader<'a> {
 }
 
 #[derive(Clone)]
-enum Conv {
+pub(crate) enum Conv {
     /// 1x1: `w [O, I]`, `b [O, 1]`.
     Pointwise { w: Tensor, b: Tensor },
     /// 3x3 (padding 1, or the downsample's stride 2): `w [O, I, 3, 3]`.
@@ -587,7 +595,7 @@ enum Conv {
 /// precomputed once in the layout of the Metal kernel (`[Cout, taps * Cin + 1]` with the bias
 /// as last column, see `kernels::gemm_weight`).
 #[derive(Clone)]
-enum Weights {
+pub(crate) enum Weights {
     Plain { w: Tensor, b: Tensor },
     Gemm(Tensor),
 }
@@ -631,7 +639,7 @@ fn use_gemm(device: &Device, dtype: DType) -> bool {
 }
 
 impl Conv {
-    fn to_dtype(&self, dtype: DType) -> Result<Self> {
+    pub(crate) fn to_dtype(&self, dtype: DType) -> Result<Self> {
         Ok(match self {
             Self::Pointwise { w, b } => Self::Pointwise {
                 w: w.to_dtype(dtype)?,
@@ -643,7 +651,7 @@ impl Conv {
     }
 
     /// Converts plain 3x3 and phase weights to the Metal kernel's layout if it applies.
-    fn prepare(self, device: &Device, dtype: DType) -> Result<Self> {
+    pub(crate) fn prepare(self, device: &Device, dtype: DType) -> Result<Self> {
         if !use_gemm(device, dtype) {
             return Ok(self);
         }
@@ -659,7 +667,7 @@ impl Conv {
         })
     }
 
-    fn forward(&self, x: &Tensor, cx: Ctx) -> Result<Tensor> {
+    pub(crate) fn forward(&self, x: &Tensor, cx: Ctx) -> Result<Tensor> {
         match self {
             Self::Pointwise { w, b } => pointwise(x, w, b),
             Self::K3(wts) => {
@@ -679,7 +687,7 @@ impl Conv {
     }
 
     /// `self.forward(x) + skip`, fused on Metal.
-    fn forward_skip(&self, x: &Tensor, skip: &Tensor, cx: Ctx) -> Result<Tensor> {
+    pub(crate) fn forward_skip(&self, x: &Tensor, skip: &Tensor, cx: Ctx) -> Result<Tensor> {
         if let Self::K3(wts) = self {
             let (_, _, h, wd) = x.dims4()?;
             if let Some(y) = wts.gemm(x, Some(skip), same3x3(h, wd))? {
@@ -691,7 +699,7 @@ impl Conv {
 
     /// `conv(upsample_nearest_2x(x))` as four 2x2 "phase" convs at the low resolution (exact,
     /// 2.25x fewer FLOPs than the 3x3 conv at the high resolution), see [`phase_weights`].
-    fn forward_up2(&self, x: &Tensor, cx: Ctx) -> Result<Tensor> {
+    pub(crate) fn forward_up2(&self, x: &Tensor, cx: Ctx) -> Result<Tensor> {
         match self {
             Self::Phase(w) => phase_forward(w, x, cx),
             _ => Err(Error::config("resample conv must be a phase conv")),
@@ -699,7 +707,7 @@ impl Conv {
     }
 
     /// The plain 3x3 kernel as phase weights for [`Self::forward_up2`].
-    fn into_phase(self) -> Result<Self> {
+    pub(crate) fn into_phase(self) -> Result<Self> {
         match self {
             Self::K3(Weights::Plain { w, b }) => Ok(Self::Phase(Weights::Plain {
                 w: phase_weights(&w)?,
@@ -709,7 +717,7 @@ impl Conv {
         }
     }
 
-    fn dtype(&self) -> DType {
+    pub(crate) fn dtype(&self) -> DType {
         match self {
             Self::Pointwise { w, .. } => w.dtype(),
             Self::K3(w) | Self::Phase(w) => w.dtype(),
@@ -717,7 +725,7 @@ impl Conv {
     }
 
     /// Keeps the first `n` output channels of a 1x1 conv.
-    fn first_outputs(&self, n: usize) -> Result<Self> {
+    pub(crate) fn first_outputs(&self, n: usize) -> Result<Self> {
         match self {
             Self::Pointwise { w, b } => Ok(Self::Pointwise {
                 w: w.narrow(0, 0, n)?.contiguous()?,
@@ -729,7 +737,7 @@ impl Conv {
 
     /// `Resample(downsample2d)`: zero pad right and bottom by one, then this 3x3 conv with
     /// stride 2 and no padding. Runs in bands of output rows like [`conv3x3`].
-    fn forward_down2(&self, x: &Tensor, cx: Ctx) -> Result<Tensor> {
+    pub(crate) fn forward_down2(&self, x: &Tensor, cx: Ctx) -> Result<Tensor> {
         let Self::K3(wts) = self else {
             return Err(Error::config("downsample conv must be 3x3"));
         };

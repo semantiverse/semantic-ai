@@ -280,11 +280,11 @@ pub(super) async fn generate(
     let loras = super::request_loras(&state.cfg, &ui.params)?;
     if !loras.is_empty()
         && state.cfg.registry.preset(preset).family
-            != semantic_image_core::gguf_meta::ModelFamily::Anima
+            == semantic_image_core::gguf_meta::ModelFamily::Krea2
     {
         return Err(ApiError::invalid(
             "lora",
-            "LoRAs are supported with Anima models only",
+            "LoRAs are supported with Anima and MOSS-Image models only",
         ));
     }
     let seed = req.seed;

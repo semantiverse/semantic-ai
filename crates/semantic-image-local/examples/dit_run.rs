@@ -167,14 +167,26 @@ fn main() -> Result<()> {
         let x = Tensor::randn(0f32, 1.0, (1, 576, 6144), &dev)?;
         drop(x);
         wait("after a 14 MB scratch tensor")?;
-        let kv = dit.prefill_reference_kv(&refs)?;
-        println!("cache {:.1} MB", kv.bytes() as f64 / 1e6);
-        wait("after the prefill (cache alive)")?;
+        let mb = |b: usize| b as f64 / 1e6;
+        // Uncompacted (the K/V in pooled scratch buffers), then compacted (the default).
+        let kv = dit.prefill_reference_kv_uncompacted(&refs)?;
+        println!(
+            "uncompacted cache {:.1} MB, holds {:.1} MB of metal buffers",
+            mb(kv.bytes()),
+            mb(kv.held_bytes())
+        );
+        wait("after the uncompacted prefill (cache alive)")?;
         drop(kv);
-        wait("after dropping the cache")?;
+        wait("after dropping the uncompacted cache")?;
         let kv = dit.prefill_reference_kv(&refs)?;
+        println!(
+            "compacted cache {:.1} MB, holds {:.1} MB of metal buffers",
+            mb(kv.bytes()),
+            mb(kv.held_bytes())
+        );
+        wait("after the compacted prefill (cache alive)")?;
         drop(kv);
-        wait("after a second prefill, dropped")?;
+        wait("after dropping the compacted cache")?;
         return Ok(());
     }
     if let Ok(lora_path) = std::env::var("DIT_RUN_AB_LORA") {
@@ -192,15 +204,24 @@ fn main() -> Result<()> {
         let refs = (0..nrefs)
             .map(|_| Tensor::randn(0f32, 1.0, (1, 16, rs, rs), &dev))
             .collect::<candle_core::Result<Vec<_>>>()?;
+        // The pre-fix behaviour, for A/B memory measurements.
+        let uncompacted = std::env::var("DIT_RUN_REF_UNCOMPACTED").is_ok();
         for round in 0..2 {
             let t = Instant::now();
-            let kv = dit.prefill_reference_kv(&refs)?;
+            let kv = if uncompacted {
+                dit.prefill_reference_kv_uncompacted(&refs)?
+            } else {
+                dit.prefill_reference_kv(&refs)?
+            };
             dev.synchronize()?;
             println!(
-                "ref prefill {round} ({nrefs} views, {} tokens): {:.2} s, cache {:.1} MB  {}",
+                "ref prefill {round} ({nrefs} views, {} tokens{}): {:.2} s, cache {:.1} MB, \
+                 holds {:.1} MB of metal buffers  {}",
                 kv.tokens(),
+                if uncompacted { ", uncompacted" } else { "" },
                 t.elapsed().as_secs_f64(),
                 kv.bytes() as f64 / 1e6,
+                kv.held_bytes() as f64 / 1e6,
                 allocated(&dev)
             );
             if round == 1 {

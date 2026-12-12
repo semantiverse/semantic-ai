@@ -4,7 +4,7 @@
 use candle_core::quantized::GgmlDType;
 use candle_core::{D, DType, Device, Tensor};
 use semantic_image_core::config::krea2::Krea2DitConfig;
-use semantic_image_local::dit::{Krea2Dit, Krea2Options, detect};
+use semantic_image_local::dit::{Krea2Dit, Krea2Options, Krea2RefKv, detect};
 use semantic_image_local::test_util::{GgufWriter, randn, rel_l2, tempdir};
 use semantic_image_local::weights::{WeightSource, open};
 use semantic_image_local::{Cond, Denoiser};
@@ -1088,6 +1088,70 @@ fn reference_cache_depends_only_on_ordered_refs() {
         dit.set_reference_latents(&refs, semantic_image_local::RefMethod::Index)
             .is_err()
     );
+}
+
+/// Compacting the reference cache (copying every key and value into storage of exactly its
+/// size, what the prefill does to leave the pooled scratch buffers) keeps the K/V and the
+/// sampling identical. The CPU stand-in for the Metal pinning: the K/V as views into larger
+/// tensors, which hold their parents until compacted.
+#[test]
+fn compacted_reference_cache_is_identical() {
+    let dir = tempdir().unwrap();
+    let model = dir.path().join("k.gguf");
+    write_model(&model, GgmlDType::F32, "");
+    let mut dit = Krea2Dit::load(&model, &Device::Cpu, Krea2Options::default()).unwrap();
+    let refs = ref_views(70);
+    let raw = dit.prefill_reference_kv_uncompacted(&refs).unwrap();
+    let kv = dit.prefill_reference_kv(&refs).unwrap();
+    assert_eq!(kv.held_bytes(), kv.bytes());
+    // Each tensor in the middle of a 3x larger one.
+    let pinned = raw
+        .map_tensors(|t| {
+            let padded = Tensor::cat(&[t, t, t], 1)?;
+            Ok(padded.narrow(1, t.dim(1)?, t.dim(1)?)?)
+        })
+        .unwrap();
+    assert_eq!(pinned.held_bytes(), 3 * pinned.bytes());
+    let compact = pinned.compact().unwrap();
+    assert_eq!(compact.held_bytes(), compact.bytes());
+    assert_eq!(compact.bytes(), raw.bytes());
+    assert_eq!(compact.grids(), raw.grids());
+    for i in 0..LAYERS {
+        let (k, v) = compact.layer(i).unwrap();
+        assert!(k.is_contiguous() && v.is_contiguous());
+        for (a, b) in [(k, raw.layer(i).unwrap().0), (v, raw.layer(i).unwrap().1)] {
+            assert_eq!(a.dims(), b.dims());
+            let (a, b) = (a.flatten_all().unwrap(), b.flatten_all().unwrap());
+            assert_eq!(
+                a.to_vec1::<f32>().unwrap(),
+                b.to_vec1::<f32>().unwrap(),
+                "layer {i}"
+            );
+        }
+        let (k, v) = kv.layer(i).unwrap();
+        assert_eq!(rel_l2(k, raw.layer(i).unwrap().0), 0.0);
+        assert_eq!(rel_l2(v, raw.layer(i).unwrap().1), 0.0);
+    }
+    // Sampling with each: bit-identical velocities.
+    let sigmas = [0.8, 0.3];
+    let c = cond(71);
+    let x = randn(&[1, C, 6, 8], 72);
+    let mut run = |kv: Krea2RefKv| {
+        dit.use_reference_kv(Some(std::sync::Arc::new(kv))).unwrap();
+        dit.prepare(&c, &sigmas).unwrap();
+        let v: Vec<Vec<f32>> = (0..sigmas.len())
+            .map(|step| {
+                let v = dit.velocity(&x, step).unwrap();
+                v.flatten_all().unwrap().to_vec1().unwrap()
+            })
+            .collect();
+        dit.use_reference_kv(None).unwrap();
+        v
+    };
+    let expected = run(raw);
+    assert_eq!(run(pinned), expected);
+    assert_eq!(run(compact), expected);
+    assert_eq!(run(kv), expected);
 }
 
 /// The isolated-reference cache on Metal (f32 grouped attention and f16 attention) against

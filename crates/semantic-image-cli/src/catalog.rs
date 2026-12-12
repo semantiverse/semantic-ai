@@ -35,6 +35,9 @@ pub const COMPONENTS: &[&str] = &[
     "t5-tokenizer",
     "vision-projector",
     "reid-adapter",
+    "moss-te",
+    "moss-vae",
+    "moss-tokenizer",
 ];
 
 // ---- The file format -------------------------------------------------------------------
@@ -145,6 +148,7 @@ enum SchedulerDef {
 enum FamilyDef {
     Krea2,
     Anima,
+    Moss,
 }
 
 impl FamilyDef {
@@ -152,6 +156,7 @@ impl FamilyDef {
         match self {
             Self::Krea2 => ModelFamily::Krea2,
             Self::Anima => ModelFamily::Anima,
+            Self::Moss => ModelFamily::Moss,
         }
     }
 }
@@ -161,6 +166,21 @@ impl FamilyDef {
 struct MultiresDef {
     size: u32,
     steps: u32,
+}
+
+/// Skip-layer guidance on the negative branch (`SkipLayerGuidanceDiTSimple`).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct UncondSkipDef {
+    layers: Vec<usize>,
+    #[serde(default)]
+    start: f64,
+    #[serde(default = "one")]
+    end: f64,
+}
+
+fn one() -> f64 {
+    1.0
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -188,6 +208,7 @@ struct ModeDef {
     /// An id of `negatives:`.
     negative: Option<String>,
     cfg_until: Option<f32>,
+    uncond_skip: Option<UncondSkipDef>,
     prompt_prefix: Option<String>,
     /// An id of `prompts:`.
     prompt: Option<String>,
@@ -511,6 +532,7 @@ impl Resolver<'_> {
             loras: m.loras.clone().or(b.loras),
             negative: m.negative.clone().or(b.negative),
             cfg_until: m.cfg_until.or(b.cfg_until),
+            uncond_skip: m.uncond_skip.clone().or(b.uncond_skip),
             prompt_prefix: m.prompt_prefix.clone().or(b.prompt_prefix),
             prompt: m.prompt.clone().or(b.prompt),
             dit: m.dit.clone().or(b.dit),
@@ -583,6 +605,22 @@ impl Resolver<'_> {
                 None => None,
             },
             cfg_until: m.cfg_until,
+            uncond_skip: match &m.uncond_skip {
+                Some(u) => {
+                    let ok = (0.0..=1.0).contains(&u.start)
+                        && (0.0..=1.0).contains(&u.end)
+                        && u.start <= u.end;
+                    if u.layers.is_empty() || !ok {
+                        bail!("{at}.uncond_skip: needs layers and 0 <= start <= end <= 1");
+                    }
+                    Some(crate::presets::UncondSkipCap {
+                        layers: leak_slice(u.layers.clone()),
+                        start: u.start,
+                        end: u.end,
+                    })
+                }
+                None => None,
+            },
             prompt_prefix: m.prompt_prefix.map(leak),
             prompt: match &m.prompt {
                 Some(id) => {
@@ -716,7 +754,7 @@ impl Catalog {
         }
 
         let mut families = vec![];
-        for f in [FamilyDef::Krea2, FamilyDef::Anima] {
+        for f in [FamilyDef::Krea2, FamilyDef::Anima, FamilyDef::Moss] {
             let key = format!("{f:?}").to_ascii_lowercase();
             let e = def
                 .families

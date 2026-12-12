@@ -27,10 +27,16 @@ pub struct LatentFormat {
     pub downscale: usize,
 }
 
-pub use semantic_image_core::schedule::{RefMethod, StepCache};
+pub use semantic_image_core::schedule::{RefMethod, StepCache, UncondSkip};
 
 pub trait TextEncoder {
     fn encode(&mut self, prompt: &str) -> Result<Cond>;
+
+    /// Encodes several prompts (for example a prompt and its negative), in one pass where the
+    /// encoder supports it. The default encodes them one by one.
+    fn encode_batch(&mut self, prompts: &[&str]) -> Result<Vec<Cond>> {
+        prompts.iter().map(|p| self.encode(p)).collect()
+    }
 
     /// Encodes `prompt` grounded on reference views in order (work package B): the recipe's
     /// template with one numbered picture marker per view, whose image-pad embeddings are
@@ -127,6 +133,18 @@ pub trait Denoiser {
     /// conditional evaluation since the last `prepare` (a threshold of 0 only measures).
     fn step_cache_changes(&self) -> Vec<(usize, f32)> {
         Vec::new()
+    }
+
+    /// Skip-layer guidance on the negative branch ([`UncondSkip`]): from the next
+    /// `prepare_guided` on, [`Self::velocity_uncond`] at a step whose sigma lies in
+    /// `sigma_range` (inclusive) skips these blocks. `None` turns it off.
+    fn set_uncond_skip(&mut self, skip: Option<(&[usize], (f64, f64))>) -> Result<()> {
+        match skip {
+            None => Ok(()),
+            Some(_) => Err(crate::Error::unsupported(
+                "skip-layer guidance on the negative branch with this model",
+            )),
+        }
     }
 
     fn prediction(&self) -> PredictionKind {

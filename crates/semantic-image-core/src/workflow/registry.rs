@@ -258,6 +258,17 @@ pub static NODES: &[NodeSpec] = &[
         "Only as the unused negative of a sampler at cfg 1.",
     ),
     node(
+        "EmptyFlux2LatentImage",
+        Cat::Latent,
+        &[
+            def("width", Int, Def::Int(1024)),
+            def("height", Int, Def::Int(1024)),
+            def("batch_size", Int, Def::Int(1)),
+        ],
+        &[Latent],
+        "As EmptySD3LatentImage (MOSS-Image's latent; the latent shape follows the model).",
+    ),
+    node(
         "EmptyLatentImage",
         Cat::Latent,
         &[
@@ -561,6 +572,21 @@ pub static NODES: &[NodeSpec] = &[
             def("filename_prefix", Str, Def::Str("ComfyUI")),
         ],
         "An output.",
+    ),
+    node(
+        "SkipLayerGuidanceDiTSimple",
+        Cat::Model,
+        &[
+            req("model", Model),
+            def("double_layers", Str, Def::Str("7, 8, 9")),
+            def("single_layers", Str, Def::Str("7, 8, 9")),
+            def("start_percent", Float, Def::Float(0.0)),
+            def("end_percent", Float, Def::Float(1.0)),
+        ],
+        &[Model],
+        "Skip-layer guidance on the negative branch (MOSS-Image only): the unconditional pass \
+         skips the `single_layers` blocks between start and end percent of the sampling. \
+         `double_layers` must be empty.",
     ),
     node(
         "TextEncodeKrea2OstrisEdit",

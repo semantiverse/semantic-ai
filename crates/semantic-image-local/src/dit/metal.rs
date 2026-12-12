@@ -117,6 +117,24 @@ kernel void unpack_q4_0_f16(
   }
 }
 
+// Q8_0 rows -> f16: one thread per 32-value block.
+struct block_q8_0 { half d; char qs[32]; };
+kernel void unpack_q8_0_f16(
+    device const block_q8_0 *src [[buffer(0)]], device half *dst [[buffer(1)]],
+    constant uint &nblocks [[buffer(2)]], uint i [[thread_position_in_grid]]) {
+  if (i >= nblocks) return;
+  block_q8_0 b = src[i];
+  const float d = float(b.d);
+  device half4 *o = (device half4 *)(dst + (ulong)i * 32);
+  for (uint j = 0; j < 8; j++) {
+    half4 v;
+    for (uint k = 0; k < 4; k++) {
+      v[k] = half(float(b.qs[j * 4 + k]) * d);
+    }
+    o[j] = v;
+  }
+}
+
 // Per-head RMSNorm (alpha f32) then half-split rope (f32 tables [L, D/2]) on rows of
 // x [B, L, H, D]; one simdgroup per (token, head) row. Output dtype U (f16 for attention).
 template <typename T, typename U>
@@ -489,14 +507,19 @@ impl CustomOp2 for GateHeads {
     }
 }
 
+/// Unpacks Q4_0 (`q8` false) or Q8_0 blocks to f16.
 struct UnpackQ40 {
     nblocks: usize,
     shape: (usize, usize),
+    q8: bool,
 }
 
 impl CustomOp1 for UnpackQ40 {
     fn name(&self) -> &'static str {
-        "dit-unpack-q4_0"
+        match self.q8 {
+            true => "dit-unpack-q8_0",
+            false => "dit-unpack-q4_0",
+        }
     }
     fn cpu_fwd(
         &self,
@@ -512,7 +535,11 @@ impl CustomOp1 for UnpackQ40 {
     ) -> candle_core::Result<(MetalStorage, Shape)> {
         let dev = x.device();
         let n = self.nblocks * 32;
-        let p = pipeline(dev, "unpack_q4_0_f16")?;
+        let kernel = match self.q8 {
+            true => "unpack_q8_0_f16",
+            false => "unpack_q4_0_f16",
+        };
+        let p = pipeline(dev, kernel)?;
         let out = dev.new_buffer(n, DType::F16, "dit-unpack")?;
         let enc = dev.command_encoder()?;
         let e = enc.as_ref();
@@ -672,5 +699,19 @@ pub fn unpack_q4_0(raw: &Tensor, n: usize, k: usize) -> candle_core::Result<Tens
     raw.contiguous()?.apply_op1_no_bwd(&UnpackQ40 {
         nblocks: n * k / 32,
         shape: (n, k),
+        q8: false,
+    })
+}
+
+/// Unpacks raw Q8_0 bytes (a U8 tensor on a Metal device, rows of 34-byte blocks) of an
+/// `[n, k]` weight to a dense f16 tensor.
+pub fn unpack_q8_0(raw: &Tensor, n: usize, k: usize) -> candle_core::Result<Tensor> {
+    if raw.dtype() != DType::U8 || raw.elem_count() != n * k / 32 * 34 || k % 32 != 0 {
+        candle_core::bail!("unpack_q8_0: bad input {:?} for [{n}, {k}]", raw.shape());
+    }
+    raw.contiguous()?.apply_op1_no_bwd(&UnpackQ40 {
+        nblocks: n * k / 32,
+        shape: (n, k),
+        q8: true,
     })
 }

@@ -4,5 +4,6 @@
 
 pub mod anima;
 pub mod krea2;
+pub mod moss;
 pub mod qwen3;
 pub mod wan;

@@ -68,7 +68,10 @@ impl ModelsResolver<'_> {
             })
             .chain([
                 presets::vae(),
+                presets::vae_for(ModelFamily::Moss),
                 presets::anima_te(),
+                presets::moss_te(),
+                presets::moss_tokenizer(),
                 presets::tokenizer(),
                 presets::t5_tokenizer(),
                 presets::vision_projector(),
@@ -158,13 +161,15 @@ pub fn model_paths(ops: &OpGraph, models_dir: Option<&Path>, offline: bool) -> R
     let dit = path(&set.dit)?;
     let te = path(&set.te)?;
     let family = semantic_image_local::detect_family(&dit)?;
-    let tokenizer = match te.extension().is_some_and(|e| e == "gguf") {
-        true => None,
-        false => Some(crate::find_tokenizer(&te, models_dir, !offline)?),
+    let tokenizer = match (family, te.extension().is_some_and(|e| e == "gguf")) {
+        (ModelFamily::Moss, _) | (_, false) => Some(crate::find_tokenizer_for(
+            family, &te, models_dir, !offline,
+        )?),
+        (_, true) => None,
     };
     let t5_tokenizer = match family {
         ModelFamily::Anima => Some(presets::t5_tokenizer().obtain(models_dir, !offline)?),
-        ModelFamily::Krea2 => None,
+        ModelFamily::Krea2 | ModelFamily::Moss => None,
     };
     Ok(ModelPaths {
         dit,
@@ -307,6 +312,7 @@ pub fn preset_request(preset: &presets::Preset) -> GenerateRequest {
         steps: preset.steps,
         cfg: preset.cfg,
         cfg_until: preset.cfg_until,
+        uncond_skip: preset.uncond_skip.map(presets::UncondSkipCap::spec),
         sampler: preset.sampler,
         scheduler: preset.scheduler,
         shift: preset.shift,
@@ -335,7 +341,7 @@ pub fn preset_set(preset: &presets::Preset, te: presets::ModelFile) -> ModelSetR
     ModelSetRef {
         dit: name(&preset.dit),
         te: name(&te),
-        vae: name(&presets::vae()),
+        vae: name(&presets::vae_for(preset.family)),
         loras: preset.loras.iter().map(|(f, s)| (name(f), *s)).collect(),
         reference: preset.reference.map(|r| RefAdapterRef {
             adapter: name(&r.adapter),
@@ -351,6 +357,7 @@ pub fn default_te(family: ModelFamily) -> presets::ModelFile {
     match family {
         ModelFamily::Krea2 => presets::TeQuant::Q8.file(),
         ModelFamily::Anima => presets::anima_te(),
+        ModelFamily::Moss => presets::moss_te(),
     }
 }
 

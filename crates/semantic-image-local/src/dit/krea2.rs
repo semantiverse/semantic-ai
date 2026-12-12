@@ -754,6 +754,36 @@ impl Krea2RefKv {
             .sum()
     }
 
+    /// Device bytes the keys and values keep alive ([`crate::memory::held_bytes`]): equal to
+    /// [`Self::bytes`] once compacted, up to the whole pooled scratch buffers they landed in
+    /// before (1.34 GB for 106 MB measured on Metal).
+    pub fn held_bytes(&self) -> usize {
+        self.layers
+            .iter()
+            .map(|(k, v)| crate::memory::held_bytes(k) + crate::memory::held_bytes(v))
+            .sum()
+    }
+
+    /// The same cache with every key and value copied into storage of exactly its size
+    /// ([`crate::memory::compact`]), so it no longer pins pooled scratch buffers.
+    pub fn compact(&self) -> Result<Self> {
+        self.map_tensors(|t| Ok(crate::memory::compact(t)?))
+    }
+
+    /// The same cache with `f` applied to every key and value (tests).
+    #[doc(hidden)]
+    pub fn map_tensors(&self, f: impl Fn(&Tensor) -> Result<Tensor>) -> Result<Self> {
+        Ok(Self {
+            layers: self
+                .layers
+                .iter()
+                .map(|(k, v)| Ok((f(k)?, f(v)?)))
+                .collect::<Result<_>>()?,
+            grids: self.grids.clone(),
+            fingerprint: self.fingerprint.clone(),
+        })
+    }
+
     /// Layer `i`'s keys and values `[1, R, KV, D]`.
     pub fn layer(&self, i: usize) -> Option<(&Tensor, &Tensor)> {
         self.layers.get(i).map(|(k, v)| (k, v))
@@ -1234,7 +1264,28 @@ impl Krea2Dit {
     /// position ids `(1 + i, y, x)`; the references attend only to each other. The result
     /// does not depend on the prompt, the target or the sampling, only on the ordered
     /// references, the model and its LoRA.
+    ///
+    /// The keys and values are compacted before they are returned: they were created among
+    /// the prefill's scratch tensors, and candle's Metal pool would otherwise leave each in a
+    /// freed scratch buffer many times its size for as long as the cache lives. The pool is
+    /// trimmed first (fewer buffers live while the copies are allocated), then each one is
+    /// copied into an exact-size buffer while the originals are still held, then the
+    /// originals are dropped and the pool trimmed again.
     pub fn prefill_reference_kv(&mut self, refs: &[Tensor]) -> Result<Krea2RefKv> {
+        let kv = self.prefill_reference_kv_uncompacted(refs)?;
+        self.device.synchronize()?;
+        let compact = kv.compact()?;
+        drop(kv);
+        self.device.synchronize()?;
+        if !self.opts.retain_prep_weights {
+            super::load::release_staging();
+        }
+        Ok(compact)
+    }
+
+    /// [`Self::prefill_reference_kv`] without the compaction (memory measurements, tests).
+    #[doc(hidden)]
+    pub fn prefill_reference_kv_uncompacted(&mut self, refs: &[Tensor]) -> Result<Krea2RefKv> {
         if refs.is_empty() {
             return Err(Error::invalid_input("no reference latents"));
         }
@@ -1274,10 +1325,6 @@ impl Krea2Dit {
             layers.push((k.contiguous()?, v.contiguous()?));
         }
         drop(xs);
-        if !self.opts.retain_prep_weights {
-            self.device.synchronize()?;
-            super::load::release_staging();
-        }
         Ok(Krea2RefKv {
             layers,
             grids,
@@ -1610,7 +1657,7 @@ impl Denoiser for Krea2Dit {
 
     fn prefill_references(&mut self, latents: &[Tensor]) -> Result<crate::RefKv> {
         let kv = std::sync::Arc::new(self.prefill_reference_kv(latents)?);
-        let bytes = kv.bytes();
+        let bytes = kv.held_bytes();
         Ok(crate::RefKv::new(kv, bytes))
     }
 

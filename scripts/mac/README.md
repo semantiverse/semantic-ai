@@ -25,7 +25,7 @@ The image crates are developed on Linux and validated on an Apple Silicon Mac (M
 - `validate_dit_speed.sh`, `turbo_speed.sh`, `turbo_cli.sh`: DiT and preset timings.
 - `memory_soak.sh`, `soak.sh`: back-to-back server jobs: idle footprint, swap, admission.
 - `upscale_bench.sh`, `upscale_e2e.sh`: upscaler timings and generate-small-then-upscale comparisons (`PRESET` env var).
-- `ref_bench.sh`, `ref_e2e.sh`, `lora_ab.sh`, `reference_validate.sh`: reference (ReID) mode.
+- `ref_bench.sh`, `ref_e2e.sh`, `lora_ab.sh`, `reference_validate.sh`: reference (ReID) mode. `ref_mem_validate.sh`: the reference cache's Metal memory (compaction).
 - `cache_ab.sh`: step-caching quality A/B.
 - `cfg_check*.sh`: cfg/negative-prompt checks against ComfyUI.
 - `private/` (git-ignored): scripts for models in the private catalog.

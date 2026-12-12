@@ -346,7 +346,7 @@ fn cache_round_trip() {
     assert_eq!(a.path(), b.path());
     // Another quantization is another file.
     let q8 = ConvertOptions {
-        quant: GgmlDType::Q8_0,
+        quant: Some(GgmlDType::Q8_0),
         ..opts.clone()
     };
     let c = resolve_diffusion_model(&path, &q8).unwrap();
@@ -561,7 +561,7 @@ fn converted_int8_convrot_dit_runs_like_dense() {
         (GgmlDType::Q4_0, 5e-2),
     ] {
         let opts = ConvertOptions {
-            quant,
+            quant: Some(quant),
             cache: ConvertCache::Dir(dir.path().join("cache")),
         };
         let resolved = resolve_diffusion_model(&ckpt, &opts).unwrap();

@@ -23,7 +23,10 @@ const SDPA_HEAD_DIMS: [usize; 8] = [32, 64, 72, 80, 96, 128, 256, 512];
 /// to keys up to `i + Lk - Lq`. Returns `[B, H, Lq, D]`.
 pub fn attention(q: &Tensor, k: &Tensor, v: &Tensor, scale: f64, causal: bool) -> Result<Tensor> {
     let (_, heads, _, head_dim) = q.dims4()?;
-    if q.device().is_metal() && SDPA_HEAD_DIMS.contains(&head_dim) {
+    // candle's f32 SDPA tiles at head dim >= 256 exceed the 32 KB of threadgroup memory
+    // ("Failed to create pipeline"; Qwen3.5's full attention has 256): matmul path instead.
+    let f32_wide = q.dtype() == candle_core::DType::F32 && head_dim >= 256;
+    if q.device().is_metal() && SDPA_HEAD_DIMS.contains(&head_dim) && !f32_wide {
         return Ok(candle_nn::ops::sdpa(
             q,
             k,

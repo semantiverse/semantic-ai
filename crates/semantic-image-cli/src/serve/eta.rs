@@ -61,6 +61,18 @@ impl Phase {
 /// Seconds a phase takes before anything was measured (M2 Pro, 1 MP, one evaluation).
 fn default_seconds(family: ModelFamily, phase: Phase) -> f64 {
     let krea = family == ModelFamily::Krea2;
+    // MOSS-Image: Qwen3.5-9B Q8_0 (~7.5 GB) loads per request; the 5B DiT at 1 MP.
+    if family == ModelFamily::Moss {
+        match phase {
+            Phase::TeLoad => return 6.0,
+            Phase::Encode => return 0.8,
+            Phase::DitLoad => return 3.0,
+            Phase::Prepare => return 0.5,
+            Phase::Step | Phase::Finishing => return 9.0,
+            Phase::Decode => return 3.0,
+            _ => {}
+        }
+    }
     match phase {
         Phase::Download => 0.0,
         Phase::TeLoad => {

@@ -546,6 +546,7 @@ fn preset_request(preset: &Preset, width: u32, height: u32) -> GenerateRequest {
         steps: preset.steps,
         cfg: preset.cfg,
         cfg_until: preset.cfg_until,
+        uncond_skip: preset.uncond_skip.map(crate::presets::UncondSkipCap::spec),
         sampler: preset.sampler,
         scheduler: preset.scheduler,
         multires,
@@ -990,11 +991,11 @@ async fn run_job(
     let model_set = state.cfg.registry.job_target(preset)?;
     if !loras.is_empty()
         && state.cfg.registry.preset(preset).family
-            != semantic_image_core::gguf_meta::ModelFamily::Anima
+            == semantic_image_core::gguf_meta::ModelFamily::Krea2
     {
         return Err(ApiError::invalid(
             "lora",
-            "LoRAs are supported with Anima models only",
+            "LoRAs are supported with Anima and MOSS-Image models only",
         ));
     }
     let cancel = CancelToken::new();

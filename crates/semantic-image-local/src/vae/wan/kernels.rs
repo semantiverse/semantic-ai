@@ -13,10 +13,41 @@
 //!   accumulates in f32.
 //!   The upscalers (`crate::upscale`) use it too, with an activation fused into the epilogue
 //!   ([`Act`]).
+//! - [`gemm`]: the same convs as banded im2col + candle's GEMM, and a direct kernel for
+//!   narrow outputs (`Cout <= 8`). [`conv2d_act`] picks the implementation ([`ConvImpl`]).
 
 use candle_core::{CpuStorage, CustomOp2, CustomOp3, DType, Layout, Shape, Tensor, WithDType};
 
 use crate::Result;
+
+pub(crate) mod gemm;
+
+/// How [`conv2d_act`] computes on Metal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ConvImpl {
+    /// The implicit-GEMM kernel with its original per-element im2col gather (for benchmarks).
+    Reference,
+    /// The implicit-GEMM kernel with the incremental gather, and [`gemm::narrow`] for
+    /// `Cout <= 8`.
+    Direct,
+    /// Banded im2col + candle's GEMM ([`gemm::conv2d`]), and [`gemm::narrow`] for `Cout <= 8`.
+    Gemm,
+}
+
+impl ConvImpl {
+    /// `SEMANTIC_CONV=gemm|direct|reference`, read once; the default is [`ConvImpl::Gemm`].
+    pub(crate) fn from_env() -> Self {
+        static IMPL: std::sync::OnceLock<ConvImpl> = std::sync::OnceLock::new();
+        *IMPL.get_or_init(|| match std::env::var("SEMANTIC_CONV").as_deref() {
+            Ok("direct") => Self::Direct,
+            Ok("reference") => Self::Reference,
+            _ => Self::Gemm,
+        })
+    }
+}
+
+/// The im2col band of [`gemm::conv2d`], in bytes.
+const IM2COL_BAND_BYTES: usize = 256 << 20;
 
 /// `x / max(||x||_channels, 1e-12) * gamma`, then SiLU if `silu`; `x [N, C, H, W]`, `gamma
 /// [1, C, 1, 1]` in `x`'s dtype. `None` if the fused op does not apply (non-contiguous input,
@@ -203,12 +234,37 @@ pub(crate) fn conv2d_act(
     {
         return Ok(None);
     }
+    conv2d_impl(x, wb, skip, geom, act, ConvImpl::from_env()).map(Some)
+}
+
+/// [`conv2d_act`] with a given implementation (Metal; the GEMM and narrow paths also run on
+/// the CPU).
+pub(crate) fn conv2d_impl(
+    x: &Tensor,
+    wb: &Tensor,
+    skip: Option<&Tensor>,
+    geom: ConvGeom,
+    act: Act,
+    imp: ConvImpl,
+) -> Result<Tensor> {
+    let cout = wb.dim(0)?;
+    if imp != ConvImpl::Reference && !geom.phase && cout <= gemm::NARROW_MAX {
+        return gemm::narrow(x, wb, skip, geom, act);
+    }
+    if imp == ConvImpl::Gemm && !(act == Act::PRelu && skip.is_some()) {
+        let band = IM2COL_BAND_BYTES / x.dtype().size_in_bytes();
+        return gemm::conv2d(x, wb, skip, geom, act, band);
+    }
     let x = x.contiguous()?;
-    let op = DirectConv { geom, act };
-    Ok(Some(match skip {
+    let op = DirectConv {
+        geom,
+        act,
+        fast: imp != ConvImpl::Reference,
+    };
+    Ok(match skip {
         Some(s) => x.apply_op3_no_bwd(wb, &s.contiguous()?, &op)?,
         None => x.apply_op2_no_bwd(wb, &op)?,
-    }))
+    })
 }
 
 /// A conv weight `[O, I, kh, kw]` and bias `[O]` in the layout of [`conv2d`].
@@ -232,6 +288,9 @@ struct DirectConv {
     geom: ConvGeom,
     #[cfg_attr(not(feature = "metal"), allow(dead_code))]
     act: Act,
+    /// The incremental im2col gather (else the original one).
+    #[cfg_attr(not(feature = "metal"), allow(dead_code))]
+    fast: bool,
 }
 
 impl CustomOp2 for DirectConv {
@@ -257,7 +316,7 @@ impl CustomOp2 for DirectConv {
         s2: &candle_core::MetalStorage,
         l2: &Layout,
     ) -> candle_core::Result<(candle_core::MetalStorage, Shape)> {
-        metal::conv2d(s1, l1, s2, l2, None, self.geom, self.act)
+        metal::conv2d(s1, l1, s2, l2, None, self)
     }
 }
 
@@ -288,7 +347,7 @@ impl CustomOp3 for DirectConv {
         s3: &candle_core::MetalStorage,
         l3: &Layout,
     ) -> candle_core::Result<(candle_core::MetalStorage, Shape)> {
-        metal::conv2d(s1, l1, s2, l2, Some((s3, l3)), self.geom, self.act)
+        metal::conv2d(s1, l1, s2, l2, Some((s3, l3)), self)
     }
 }
 
@@ -299,7 +358,7 @@ mod metal {
     use candle_metal_kernels::metal::ComputeCommandEncoder;
     use objc2_metal::MTLSize;
 
-    use super::{Act, ConvGeom};
+    use super::{Act, ConvGeom, DirectConv};
 
     const SOURCE: &str = r#"
 #include <metal_stdlib>
@@ -370,18 +429,54 @@ struct ConvParams {
         }                                                                                  \
     }
 
+// The incremental gather: the tap state (bounds, address) changes only when the channel
+// wraps, so a K tile costs one load and two adds per element instead of a division and four
+// compares.
+#define TAP_STATE                                                                          \
+    {                                                                                      \
+        int ky = int(tap / p.kw);                                                          \
+        int iy = iy0 + ky;                                                                 \
+        int ix = ix0 + int(tap) - ky * int(p.kw);                                          \
+        ok = pix_ok && tap < taps && iy >= 0 && iy < int(p.h) && ix >= 0 && ix < int(p.w); \
+        xp = x + (ok ? ((ulong)c * hw + ulong(uint(iy) * p.w + uint(ix))) : ulong(0));          \
+    }
+
+#define LOAD_TILE_FAST(K0)                                                                 \
+    {                                                                                      \
+        uint ka = (K0) + ak0;                                                              \
+        for (uint i = 0; i < 16; i++) {                                                    \
+            ra[i] = (row_ok && ka + i < K) ? wrow[ka + i] : T(0);                          \
+        }                                                                                  \
+        uint k = (K0) + bk0;                                                               \
+        uint tap = k / p.cin;                                                              \
+        uint c = k - tap * p.cin;                                                          \
+        bool ok = false;                                                                   \
+        device const T *xp = x;                                                            \
+        TAP_STATE                                                                          \
+        for (uint i = 0; i < 16; i++) {                                                    \
+            rb[i] = (ok && k < K) ? *xp : T(0);                                            \
+            k++;                                                                           \
+            c++;                                                                           \
+            xp += hw;                                                                      \
+            if (c == p.cin) { c = 0; tap++; TAP_STATE }                                    \
+        }                                                                                  \
+    }
+
+#define LOAD(K0) if (FAST) LOAD_TILE_FAST(K0) else LOAD_TILE(K0)
+
 // One threadgroup (4 simdgroups, 128 threads) computes a 64 (output channels) x 64 (pixels)
 // tile of out[co, p] = sum_k W[co, k] * col[k, p], k = tap * cin + c; each simdgroup a 32x32
 // quarter as 4x4 8x8 f32 accumulators. The im2col tile is gathered straight from the input;
 // the next K tile is fetched into registers while the current one is multiplied. Small
 // threadgroup memory (10.7 KB for f16) keeps several threadgroups per core. The tiles stay in
 // the input type; the products accumulate in f32.
-template <typename T>
+template <typename T, bool FAST>
 void conv_impl(device const T* x, device const T* wb, device const T* skip, device T* y,
                constant ConvParams& p, uint3 tg, uint tid, uint sg, uint lane,
                threadgroup T* As, threadgroup T* Bs, threadgroup float* Es) {
     const uint taps = p.kh * p.kw;
     const uint K = p.cin * taps;
+    const ulong hw = (ulong)p.h * p.w;
     const uint ldw = p.ldw;
     const uint P = p.oh * p.ow;
     const uint m0 = tg.y * BM;
@@ -411,14 +506,14 @@ void conv_impl(device const T* x, device const T* wb, device const T* skip, devi
 
     T ra[16];
     T rb[16];
-    LOAD_TILE(0)
+    LOAD(0)
     for (uint k0 = 0; k0 < K; k0 += BK) {
         for (uint i = 0; i < 16; i++) {
             As[am * LDA + ak0 + i] = ra[i];
             Bs[(bk0 + i) * LDB + bn] = rb[i];
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (k0 + BK < K) LOAD_TILE(k0 + BK)
+        if (k0 + BK < K) { LOAD(k0 + BK) }
         for (uint kk = 0; kk < BK; kk += 8) {
             simdgroup_matrix<T, 8, 8> a[4];
             simdgroup_matrix<T, 8, 8> b[4];
@@ -477,7 +572,7 @@ void conv_impl(device const T* x, device const T* wb, device const T* skip, devi
     }
 }
 
-#define CONV(NAME, T)                                                                      \
+#define CONV(NAME, T, FAST)                                                                \
 kernel void NAME(device const T* x [[buffer(0)]], device const T* wb [[buffer(1)]],        \
                  device const T* skip [[buffer(2)]], device T* y [[buffer(3)]],            \
                  constant ConvParams& p [[buffer(4)]],                                     \
@@ -488,11 +583,13 @@ kernel void NAME(device const T* x [[buffer(0)]], device const T* wb [[buffer(1)
     threadgroup T As[BM * LDA];                                                            \
     threadgroup T Bs[BK * LDB];                                                            \
     threadgroup float Es[4 * 64];                                                          \
-    conv_impl<T>(x, wb, skip, y, p, tg, tid, sg, lane, As, Bs, Es);                        \
+    conv_impl<T, FAST>(x, wb, skip, y, p, tg, tid, sg, lane, As, Bs, Es);                  \
 }
 
-CONV(wan_conv_f32, float)
-CONV(wan_conv_f16, half)
+CONV(wan_conv_f32, float, true)
+CONV(wan_conv_f16, half, true)
+CONV(wan_conv_ref_f32, float, false)
+CONV(wan_conv_ref_f16, half, false)
 "#;
 
     #[repr(C)]
@@ -524,6 +621,8 @@ CONV(wan_conv_f16, half)
             ("norm", DType::F16) => "wan_channel_norm_f16",
             ("conv", DType::F32) => "wan_conv_f32",
             ("conv", DType::F16) => "wan_conv_f16",
+            ("conv_ref", DType::F32) => "wan_conv_ref_f32",
+            ("conv_ref", DType::F16) => "wan_conv_ref_f16",
             _ => candle_core::bail!("wan kernels: unsupported dtype {dtype:?}"),
         })
     }
@@ -585,9 +684,9 @@ CONV(wan_conv_f16, half)
         sw: &MetalStorage,
         lw: &Layout,
         skip: Option<(&MetalStorage, &Layout)>,
-        g: ConvGeom,
-        act: Act,
+        op: &DirectConv,
     ) -> candle_core::Result<(MetalStorage, Shape)> {
+        let (g, act): (ConvGeom, Act) = (op.geom, op.act);
         let dtype = sx.dtype();
         let (n, cin, h, w) = lx.shape().dims4()?;
         let (cout, ldw) = lw.shape().dims2()?;
@@ -611,7 +710,8 @@ CONV(wan_conv_f16, half)
         }
         let elems = out_shape.elem_count();
         let device = sx.device();
-        let pipeline = KERNELS.pipeline(device, kernel_name("conv", dtype)?)?;
+        let base = if op.fast { "conv" } else { "conv_ref" };
+        let pipeline = KERNELS.pipeline(device, kernel_name(base, dtype)?)?;
         let output = device
             .new_buffer_builder()
             .with_size_for(elems, dtype)
@@ -705,8 +805,126 @@ mod tests {
     }
 }
 
+/// Metal: every [`ConvImpl`] against candle's conv2d on the CPU (3x3, stride 2, phase, skip,
+/// activations, batch, f32 and f16).
+#[cfg(all(test, feature = "metal"))]
+mod metal_tests {
+    use super::*;
+    use crate::test_util::{randn, rel_l2};
+    use candle_core::Device;
+
+    #[test]
+    fn metal_conv_impls_match_candle() {
+        let dev = Device::new_metal(0).unwrap();
+        let cpu = Device::Cpu;
+        let (n, cin, h, w) = (2, 20, 13, 11);
+        let x = randn(&[n, cin, h, w], 1);
+        let cases: [(usize, &str); 5] = [
+            (70, "same"),
+            (3, "same"),
+            (70, "down"),
+            (36, "phase"),
+            (5, "phase"),
+        ];
+        for (cout, kind) in cases {
+            let wt = (randn(&[cout, cin, 3, 3], 2) * 0.2).unwrap();
+            let b = randn(&[cout], 3);
+            let (expected, wb, geom) = match kind {
+                "same" => (
+                    x.conv2d(&wt, 1, 1, 1, 1).unwrap(),
+                    gemm_weight(&wt, &b).unwrap(),
+                    ConvGeom {
+                        kh: 3,
+                        kw: 3,
+                        stride: 1,
+                        pad_t: 1,
+                        pad_l: 1,
+                        oh: h,
+                        ow: w,
+                        phase: false,
+                    },
+                ),
+                "down" => {
+                    let p = x
+                        .pad_with_zeros(2, 0, 1)
+                        .unwrap()
+                        .pad_with_zeros(3, 0, 1)
+                        .unwrap();
+                    let y = p.conv2d(&wt, 0, 2, 1, 1).unwrap();
+                    let (_, _, oh, ow) = y.dims4().unwrap();
+                    let g = ConvGeom {
+                        kh: 3,
+                        kw: 3,
+                        stride: 2,
+                        pad_t: 0,
+                        pad_l: 0,
+                        oh,
+                        ow,
+                        phase: false,
+                    };
+                    (y, gemm_weight(&wt, &b).unwrap(), g)
+                }
+                _ => {
+                    let up = x.upsample_nearest2d(2 * h, 2 * w).unwrap();
+                    let wp = crate::vae::wan::phase_weights(&wt).unwrap();
+                    let g = ConvGeom {
+                        kh: 2,
+                        kw: 2,
+                        stride: 1,
+                        pad_t: 1,
+                        pad_l: 1,
+                        oh: h + 1,
+                        ow: w + 1,
+                        phase: true,
+                    };
+                    (
+                        up.conv2d(&wt, 1, 1, 1, 1).unwrap(),
+                        gemm_weight(&wp, &b.repeat(4).unwrap()).unwrap(),
+                        g,
+                    )
+                }
+            };
+            let expected = expected
+                .broadcast_add(&b.reshape((1, cout, 1, 1)).unwrap())
+                .unwrap();
+            let skip = randn(expected.dims(), 4);
+            let with_skip =
+                (expected.maximum(&(&expected * 0.2).unwrap()).unwrap() + &skip).unwrap();
+            for imp in [ConvImpl::Reference, ConvImpl::Direct, ConvImpl::Gemm] {
+                for (dt, tol) in [(DType::F32, 1e-5), (DType::F16, 3e-3)] {
+                    let to = |t: &Tensor| t.to_dtype(dt).unwrap().to_device(&dev).unwrap();
+                    let y = conv2d_impl(&to(&x), &to(&wb), None, geom, Act::None, imp)
+                        .unwrap()
+                        .to_device(&cpu)
+                        .unwrap();
+                    let err = rel_l2(&y, &expected);
+                    assert!(err < tol, "{kind} {cout} {imp:?} {dt:?}: {err}");
+                    if !geom.phase {
+                        let y = conv2d_impl(
+                            &to(&x),
+                            &to(&wb),
+                            Some(&to(&skip)),
+                            geom,
+                            Act::Leaky(0.2),
+                            imp,
+                        )
+                        .unwrap()
+                        .to_device(&cpu)
+                        .unwrap();
+                        let err = rel_l2(&y, &with_skip);
+                        assert!(err < tol, "{kind} {cout} {imp:?} {dt:?} skip: {err}");
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// `cargo test --release --features metal -p semantic-image-local bench_convs -- --ignored
-/// --nocapture`: candle's conv2d against the custom kernel at the decoder's shapes.
+/// --nocapture`: every [`ConvImpl`] (and candle's conv2d at the small sizes) at the shapes of
+/// the FLUX.2 and Wan decoders and encoders at 1024^2, in f16. Prints ms and TFLOP/s of the
+/// executed GEMM (for phase convs: `4 O` outputs on the `(H + 1) x (W + 1)` grid, 2x2 taps)
+/// and the rel L2 against the reference kernel.
 #[cfg(all(test, feature = "metal"))]
 mod bench {
     use super::*;
@@ -726,57 +944,92 @@ mod bench {
             dev.synchronize().unwrap();
             t.elapsed().as_secs_f64() / 3.0
         };
-        for (cin, cout, hw) in [
-            (96, 96, 1024),
-            (192, 192, 512),
-            (384, 384, 256),
-            (384, 384, 128),
-            (96, 3, 1024),
-        ] {
-            let x = randn(&[1, cin, hw, hw], 1)
-                .to_dtype(DType::F16)
-                .unwrap()
-                .to_device(&dev)
-                .unwrap();
-            let w = (randn(&[cout, cin, 3, 3], 2) * 0.05)
-                .unwrap()
-                .to_dtype(DType::F16)
-                .unwrap()
-                .to_device(&dev)
-                .unwrap();
-            let b = randn(&[cout], 3)
-                .to_dtype(DType::F16)
-                .unwrap()
-                .to_device(&dev)
-                .unwrap();
-            let wb = gemm_weight(&w, &b).unwrap();
-            let geom = ConvGeom {
-                kh: 3,
-                kw: 3,
-                stride: 1,
-                pad_t: 1,
-                pad_l: 1,
-                oh: hw,
-                ow: hw,
-                phase: false,
+        let to = |t: Tensor| t.to_dtype(DType::F16).unwrap().to_device(&dev).unwrap();
+        // (label, cin, cout, input size, kind)
+        let shapes: [(&str, usize, usize, usize, &str); 16] = [
+            ("mid / level 0", 384, 384, 128, "same"),
+            ("level 1", 384, 384, 256, "same"),
+            ("level 2 first", 384, 192, 512, "same"),
+            ("level 2", 192, 192, 512, "same"),
+            ("level 3 first", 192, 96, 1024, "same"),
+            ("level 3", 96, 96, 1024, "same"),
+            ("full level 3", 128, 128, 1024, "same"),
+            ("conv_out", 96, 3, 1024, "same"),
+            ("up 128->256", 384, 384, 128, "phase"),
+            ("up 256->512", 384, 384, 256, "phase"),
+            ("up 512->1024", 192, 192, 512, "phase"),
+            ("enc conv_in", 3, 128, 1024, "same"),
+            ("enc level 0", 128, 128, 1024, "same"),
+            ("enc down 1024", 128, 128, 1024, "down"),
+            ("enc down 512", 256, 256, 512, "down"),
+            ("enc level 3", 512, 512, 128, "same"),
+        ];
+        for (label, cin, cout, hw, kind) in shapes {
+            let x = to(randn(&[1, cin, hw, hw], 1));
+            let wt = (randn(&[cout, cin, 3, 3], 2) * (1.0 / (9.0 * cin as f64).sqrt())).unwrap();
+            let b = randn(&[cout], 3);
+            let (wb, geom) = match kind {
+                "same" => (
+                    gemm_weight(&wt, &b).unwrap(),
+                    ConvGeom {
+                        kh: 3,
+                        kw: 3,
+                        stride: 1,
+                        pad_t: 1,
+                        pad_l: 1,
+                        oh: hw,
+                        ow: hw,
+                        phase: false,
+                    },
+                ),
+                "down" => (
+                    gemm_weight(&wt, &b).unwrap(),
+                    ConvGeom {
+                        kh: 3,
+                        kw: 3,
+                        stride: 2,
+                        pad_t: 0,
+                        pad_l: 0,
+                        oh: hw / 2,
+                        ow: hw / 2,
+                        phase: false,
+                    },
+                ),
+                _ => (
+                    gemm_weight(
+                        &crate::vae::wan::phase_weights(&wt).unwrap(),
+                        &b.repeat(4).unwrap(),
+                    )
+                    .unwrap(),
+                    ConvGeom {
+                        kh: 2,
+                        kw: 2,
+                        stride: 1,
+                        pad_t: 1,
+                        pad_l: 1,
+                        oh: hw + 1,
+                        ow: hw + 1,
+                        phase: true,
+                    },
+                ),
             };
-            let candle = || {
-                x.conv2d(&w, 1, 1, 1, 1)
-                    .unwrap()
-                    .broadcast_add(&b.reshape((1, cout, 1, 1)).unwrap())
-                    .unwrap()
-            };
-            let custom = || conv2d(&x, &wb, None, geom).unwrap().unwrap();
-            let err = rel_l2(&custom(), &candle());
-            let gflop = 2.0 * 9.0 * (cin * cout * hw * hw) as f64 / 1e9;
-            let (tc, tk) = (time(&candle), time(&custom));
-            eprintln!(
-                "{cin}->{cout} @ {hw}^2: candle {:.1} ms ({:.2} TFLOPS), custom {:.1} ms ({:.2} TFLOPS), rel l2 {err:.1e}",
-                tc * 1e3,
-                gflop / tc / 1e3,
-                tk * 1e3,
-                gflop / tk / 1e3
-            );
+            let wb = to(wb);
+            let rows = wb.dim(0).unwrap();
+            let gflop = 2.0 * (geom.kh * geom.kw * cin * rows * geom.oh * geom.ow) as f64 / 1e9;
+            let run = |imp: ConvImpl| conv2d_impl(&x, &wb, None, geom, Act::None, imp).unwrap();
+            let reference = run(ConvImpl::Reference);
+            let mut line =
+                format!("{label:>14} {cin:>3}->{cout:<3} @ {hw:>4}^2 {kind:<5} {gflop:6.1} GFLOP:");
+            for imp in [ConvImpl::Reference, ConvImpl::Direct, ConvImpl::Gemm] {
+                let t = time(&|| run(imp));
+                let err = rel_l2(&run(imp), &reference);
+                line += &format!(
+                    "  {imp:?} {:7.1} ms {:5.2} TF/s ({err:.0e})",
+                    t * 1e3,
+                    gflop / t / 1e3
+                );
+            }
+            eprintln!("{line}");
         }
     }
 }

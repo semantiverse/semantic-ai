@@ -13,13 +13,29 @@ Measured on the M2 Pro (stock Turbo Q4_0, 1024², real ReID r32). Tools: `exampl
 - **The side path costs little.** Block-level measurements on an idle GPU: no LoRA 872 ms/block, which is 24.4 s/step. With the unmerged ReID side path it was 954 ms (+2.3 s/step, +9%) before the fix. The fix writes the gate/up update into one contiguous delta, where it was added into strided halves and then concatenated. With it the side path is 902 ms (+0.84 s/step, +3.4%). The isolated reference K/V adds little per step on top of that: 1 view is 576 tokens, 3 views are 1728.
 - **Most of the "+14 s/step" was environmental.** Whole-step timings drifted between 23.7 and 42 s with or without the LoRA. Other agents' cargo builds and jobs were running beside the GPU-locked runs. In the CLI, text-only steps of an int8 ConvRot community Turbo finetune took 35–36 s and reference steps 37.5–39.4 s. Benchmark with the Mac otherwise idle, and put builds under the lock too.
 - **The ref prefill is linear in tokens:** 3.7 s for 1 view, 12.9 s for 3 (16 s with real Qwen grounding in the CLI).
-- **Memory: the reference cache pins about 1.3 GB.** Its tensors total 106 MB, but its Metal allocation is 1.34 GB. candle's pool (`find_available_buffer`) hands each new tensor the smallest *free* buffer that fits. So the ~2 MB K/V tensors land in freed 16–64 MiB scratch buffers. That is the +2 GB peak footprint of reference runs (10.6 vs 8.6 GB). The same effect probably affects other long-lived small tensors, such as cached latents and features, which is relevant to D's memory investigation.
-  - Planned fix: after the prefill, `synchronize()` so the unused buffers are dropped. Then `copy()` every K/V while still holding the originals, then drop the originals. A first try passed the Metal unit tests. Its real-weight check hit a Metal OOM while other jobs were running, so it was reverted until it can be validated.
+- **Memory: the reference cache pinned about 1.3 GB. Fix implemented, pending Mac validation.** Its tensors total 106 MB, but its Metal allocation was 1.34 GB. candle's pool (`find_available_buffer`) hands each new tensor the smallest *free* buffer that fits, so the ~2 MB K/V tensors land in freed 16–64 MiB scratch buffers. That is the +2 GB peak footprint of reference runs (10.6 vs 8.6 GB).
+  - The planned `synchronize()` + `copy()` would not have worked: on Metal `Tensor::copy` (`try_clone`) shares the buffer, and even a real copy through the pool is rounded up to a power of two.
+  - Implemented: `memory::compact` copies a tensor into an exact-size buffer from `new_private_buffer`, outside the pool, and removes it from the residency set so it is freed with its last tensor. The prefill trims the pool, compacts every K/V while holding the originals, drops them and trims again. Cached latents and vision features are compacted the same way. `RefCache` now counts `memory::held_bytes`: the whole backing buffer, so pinning would show in `/health` and the budget.
+  - Validate on the Mac: `~/work/bin/flock ~/work/gpu.lock caffeinate -s -i bash scripts/mac/ref_mem_validate.sh`. Expect the cache to hold ~106 MB instead of ~1.34 GB of Metal buffers, and the 1-ref peak footprint at ~8.7 GB instead of 10.6 GB (8.6 GB without a reference).
 - **Still to do:**
   - Fuse the side path's casts. One `x` → f16 cast and one stacked `A` GEMM for q/k/v/gate saves ~5 ms/block.
   - Benchmark merging `B·A` into the f16 unpack slab. That costs ~0.8 TFLOP/step of K=32 GEMMs, so it is probably not faster than the side path.
   - Turbo cfg-truncation A/B and the cfg 1 vs 1.1 timing (`scripts/mac/turbo_*.sh`) never ran.
 - **E2E samples** are in `target/image-samples/ref-e2e/` (`prompts.md` has the prompts, settings and notes). Identity transfers well. The reference outfit is copied into every scene, and scene composition is weak: the café/book scene collapses to the reference framing.
+
+## Native 1024² first
+- 512² + 2x upscale was measured and judged visibly worse than native 1024² (user,
+  2026-12-03): the models are trained at ~1 MP. Don't make small-then-upscale a default or a
+  "fast" mode; optimise the native 1024² path (DiT step, TE stage, VAE decode) instead.
+
+## MOSS-Image (MOSS.md "Open issues")
+- [ ] Run MOSS-Image Base and more community finetunes on the Mac (Base not downloaded).
+- [ ] Turbo schedule: `simple` (author's workflow) vs `normal` (the LoRA's training anchors), more A/B.
+- [ ] Layout prompts: a node/UI that builds `MOSSImageLayoutPrompt`'s JSON.
+- [ ] Previews: a TAE (`taef2`) instead of the linear Flux2 factors.
+- [ ] Quality mode is ~9 min at 1024² (50 evaluations): evaluate cfg truncation / fewer steps.
+- [ ] The Wan VAE's `real_256_f16` parity bound fails (0.0195 vs 1e-2) on HEAD too; find out whether the fixture or the bound is off.
+- [ ] Use the GEMM conv path's speedup for Krea 2 / Anima timings (re-measure their decode; not done).
 
 ## Other open items
 - [ ] Choose the model for the fast preset: a Krea2 Turbo GGUF, a converted int8 community Turbo finetune, or a turbo LoRA merged into Stable Yogi.
@@ -37,7 +53,7 @@ Measured on the M2 Pro (stock Turbo Q4_0, 1024², real ReID r32). Tools: `exampl
 ## Validation and deployment
 - [ ] Redeploy the server on the test Mac: it still runs a build from before the YAML catalog. Rebuild from main (with the local `private.yaml` in place if wanted) and restart with logs to /dev/null and `--gpu-lock`.
 - [ ] Run `scripts/mac/reference_validate.sh` (ComfyUI ReID oracle parity, stage table, A/B sheet) once reference work resumes.
-- [ ] Measure Anima Turbo at 512² + 2× upscale (speed and quality vs native 1024²).
+- [ ] ~~Measure Anima Turbo at 512² + 2× upscale~~ (deprioritised: small-then-upscale is visibly worse than native 1024², see "Native 1024² first").
 - [ ] Re-measure the int8 community Turbo finetune at native 1024² and 768² + 2× now that the sleep fix is in (earlier numbers include sleep stalls).
 - [ ] Krea 2 step-caching quality A/B (`scripts/mac/cache_ab.sh`) and Anima ComfyUI baselines (timing + parity on the same Mac).
 

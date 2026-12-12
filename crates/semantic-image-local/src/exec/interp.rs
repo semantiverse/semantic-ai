@@ -68,6 +68,7 @@ pub fn request_of(spec: &SampleSpec) -> GenerateRequest {
         capture_terminal: spec.capture_terminal,
         cache: spec.cache,
         cfg_until: spec.cfg_until,
+        uncond_skip: spec.uncond_skip.clone(),
         ..Default::default()
     }
 }

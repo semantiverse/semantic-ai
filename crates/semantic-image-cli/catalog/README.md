@@ -27,7 +27,8 @@ aliases:                            # extra names for presets
 files:                              # model files by id
   vae:                              # the ids below are looked up by the code and required:
     kind: vae                       #   vae, te-q8, te-q4km, anima-te, tokenizer,
-    hf:                             #   t5-tokenizer, vision-projector, reid-adapter
+    hf:                             #   t5-tokenizer, vision-projector, reid-adapter,
+                                    #   moss-te, moss-vae, moss-tokenizer
       repo: example-org/example-repo
       path: split_files/vae/vae.safetensors
       revision: 0123abcd            # optional
@@ -72,18 +73,21 @@ modes:                              # shared modes, referenced by id
     prompt_prefix: "masterpiece, "  # put in front of every prompt
     prompt: demo                    # an id of `prompts`, instead of the model's
     cfg_until: 0.5                  # guide only the first fraction of the steps
+    uncond_skip: { layers: [22], start: 0.0, end: 0.5 }   # MOSS-Image: skip these blocks in
+                                    #   the unconditional pass over this part of the sampling
     dit: <file>                     # a checkpoint for this mode instead of the model's
     reference: reid                 # takes reference images
 
 families:                           # modes and prompt of checkpoints found in the models
-  krea2: { modes: [demo-fast], prompt: demo }   # directory (krea2 and anima required)
+  krea2: { modes: [demo-fast], prompt: demo }   # directory (krea2, anima and moss required)
   anima: { modes: [demo-fast], prompt: demo }
+  moss: { modes: [demo-fast], prompt: demo }
 
 models:                             # in listing order
   - id: demo                        # lower case, digits and `-`
     name: Demo Model
     description: A demo checkpoint.
-    family: krea2                   # krea2 | anima
+    family: krea2                   # krea2 | anima | moss
     dit: <file>                     # a file id, or a file defined in place
     modes:                          # the first is the default (what `demo` selects)
       - demo-fast                   # a shared mode by id,

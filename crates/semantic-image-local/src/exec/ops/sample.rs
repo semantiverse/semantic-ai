@@ -86,6 +86,15 @@ pub fn sample(
         let t = Instant::now();
         dit.set_reference_latents(ref_latents, req.ref_method)?;
         dit.set_step_cache(req.cache)?;
+        // Skip-layer guidance on the negative branch (only with guidance).
+        match req
+            .uncond_skip
+            .as_ref()
+            .filter(|s| uncond.is_some() && !s.layers.is_empty())
+        {
+            Some(s) => dit.set_uncond_skip(Some((&s.layers, s.sigma_range(&sampling))))?,
+            None => dit.set_uncond_skip(None)?,
+        }
         match uncond {
             Some(uncond) => dit.prepare_guided(cond, uncond, model_sigmas)?,
             None => dit.prepare(cond, model_sigmas)?,

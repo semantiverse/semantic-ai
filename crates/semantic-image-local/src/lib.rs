@@ -16,6 +16,7 @@ pub mod exec;
 pub mod lora;
 pub mod memory;
 pub mod model;
+pub mod moss;
 pub mod pipeline;
 pub mod reference;
 pub mod sampler;

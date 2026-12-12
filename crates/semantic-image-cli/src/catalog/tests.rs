@@ -22,10 +22,13 @@ fn dump(c: &Catalog) -> String {
         "reid-adapter",
         "te-q8",
         "te-q4km",
+        "moss-te",
+        "moss-vae",
+        "moss-tokenizer",
     ] {
         writeln!(s, "{:#?}", c.file(id)).unwrap();
     }
-    for family in [ModelFamily::Krea2, ModelFamily::Anima] {
+    for family in [ModelFamily::Krea2, ModelFamily::Anima, ModelFamily::Moss] {
         let (modes, prompt) = c.family(family);
         writeln!(s, "{modes:#?}\n{prompt:?}").unwrap();
     }
@@ -101,6 +104,9 @@ files:
   t5-tokenizer: { kind: tokenizer, local_names: [t5.json], size_gb: 0.01 }
   vision-projector: { kind: vision, local_names: [mmproj.gguf], size_gb: 1 }
   reid-adapter: { kind: adapter, local_names: [adapter.safetensors], size_gb: 0.2 }
+  moss-te: { kind: text_encoder, local_names: [moss_te.safetensors], size_gb: 9 }
+  moss-vae: { kind: vae, local_names: [flux2_vae.safetensors], size_gb: 0.25 }
+  moss-tokenizer: { kind: tokenizer, local_names: [qwen35.json], size_gb: 0.02 }
   demo-lora: { kind: lora, local_names: [demo_lora.safetensors], size_gb: 0.1 }
 prompts: { demo: A lighthouse on a cliff at dusk. }
 negatives: { demo: blurry }
@@ -115,6 +121,7 @@ modes:
 families:
   krea2: { modes: [base-fast], prompt: demo }
   anima: { modes: [base-fast], prompt: demo }
+  moss: { modes: [base-fast], prompt: demo }
 models:
   - id: demo
     name: Demo Model
@@ -209,7 +216,7 @@ fn errors_name_the_file_and_path() {
         e.starts_with("my.yaml: models[0].modes[0].steps: invalid type"),
         "{e}"
     );
-    assert!(e.contains("line 37"), "{e}");
+    assert!(e.contains("line 41"), "{e}");
     let e = err(&CUSTOM.replace("sampler: er_sde", "sampler: dpm"));
     assert!(
         e.contains("my.yaml: models[0].modes[0]") && e.contains("dpm"),

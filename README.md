@@ -70,7 +70,7 @@ cargo run --release -p semantic-voice-bench -- --tasks tts,tts-q8,stt-1b,stt-2.6
 ## Images
 
 Local text-to-image with Krea 2 (12 B DiT, GGUF Q4_0), the Qwen3-VL-4B text encoder and the
-Wan 2.1 / Qwen-Image VAE, in [`semantic-image-local`](crates/semantic-image-local) (library,
+Wan 2.1 / Qwen-Image VAE (also Anima and MOSS-Image, see below), in [`semantic-image-local`](crates/semantic-image-local) (library,
 `Txt2Img`) and [`semantic-image-cli`](crates/semantic-image-cli) (`semantic-image`). The
 default reproduces a ComfyUI workflow: 1024², 10 steps of ER-SDE on the `normal` schedule at
 cfg 1. The sampler math matches ComfyUI (tested against it); seeds do not, so the same seed
@@ -80,7 +80,7 @@ Further docs:
 - [DESIGN.md](crates/semantic-image-local/DESIGN.md): status, measured times, decisions.
 - [TODO.md](crates/semantic-image-local/TODO.md): open work.
 - [scripts/mac/README.md](scripts/mac/README.md): how to test on the Mac.
-- Research and plans: [SPEEDUP_RESEARCH](crates/semantic-image-local/SPEEDUP_RESEARCH.md), [ANE_SPIKE](crates/semantic-image-local/ANE_SPIKE.md), [ANIMA](crates/semantic-image-local/ANIMA.md), [REFERENCE_PLAN](crates/semantic-image-local/REFERENCE_PLAN.md), [MULTI_CHARACTER_RESEARCH](crates/semantic-image-local/MULTI_CHARACTER_RESEARCH.md), [WORKFLOW_GRAPH_PLAN](crates/semantic-image-local/WORKFLOW_GRAPH_PLAN.md).
+- Research and plans: [SPEEDUP_RESEARCH](crates/semantic-image-local/SPEEDUP_RESEARCH.md), [ANE_SPIKE](crates/semantic-image-local/ANE_SPIKE.md), [ANIMA](crates/semantic-image-local/ANIMA.md), [MOSS](crates/semantic-image-local/MOSS.md), [REFERENCE_PLAN](crates/semantic-image-local/REFERENCE_PLAN.md), [MULTI_CHARACTER_RESEARCH](crates/semantic-image-local/MULTI_CHARACTER_RESEARCH.md), [WORKFLOW_GRAPH_PLAN](crates/semantic-image-local/WORKFLOW_GRAPH_PLAN.md).
 - The model catalog format: [catalog/README.md](crates/semantic-image-cli/catalog/README.md).
 
 ```sh
@@ -208,6 +208,15 @@ prompt, prompt tags) and download sources. A plain model id selects its default 
   Turbo LoRA at load (they have no Turbo checkpoint); on Anima Base the LoRA is available
   through the LoRA field.
   Anima uses Qwen3-0.6B and a T5 tokenizer (downloaded with the model) and the same VAE.
+- MOSS-Image (OpenMOSS, 5 B, natural-language prompts and in-image text;
+  [MOSS.md](crates/semantic-image-local/MOSS.md)): `moss-quality` (MOSS-Image SFT, 25 ER-SDE
+  steps at cfg 2.5 with block 22 skipped in the unconditional pass for the first half, the
+  ComfyUI template), `moss-turbo` (the SFT 4-step LoRA at load: 4 Euler steps at cfg 1),
+  `moss-base-quality`. The int8 ConvRot (or bf16) checkpoints are converted once to a Q8_0
+  GGUF (~5.6 GB); the 9 B Qwen3.5 text encoder (9.75 GB download) is converted once to a Q8_0
+  GGUF of its language model and runs as its own stage, released before the DiT loads; the
+  VAE is FLUX.2's. `--no-uncond-skip` turns the skip-layer guidance off. Community MOSS
+  finetunes (Civitai "MOSS Image") load the same way.
 - Any other checkpoint of a known family in the models directory appears too, named after its
   file (`my-merge-v2-quality`, ...), with the family's default modes.
 
@@ -216,7 +225,8 @@ The old names `quality`, `fast`, `turbo`, `raw`, `animaturbo` and `animaturbo-tu
 overridden: `--steps`, `--cfg`, `--sampler er-sde|euler`, `--scheduler normal|simple|beta`,
 `--shift`, `--low-size 640 --low-steps 7` / `--no-multires`, `-W/-H` (multiples of 16),
 `--seed`. `--lora FILE[:STRENGTH]` (server: `lora: "name[:strength],..."`, files in the models
-directory's `Loras/`) merges further LoRAs into an Anima model.
+directory's `Loras/`) merges further LoRAs into an Anima model, or applies them unmerged (a
+low-rank side path on the quantized weights) to a MOSS-Image model.
 
 Upscaling: `--upscale 2x` (or `4x`; server and UI: `upscale`, `upscale_model`) runs a GAN
 super-resolution model (Real-ESRGAN, BSD-3) on each image after the VAE decoder, as a stage of

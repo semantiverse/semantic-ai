@@ -12,6 +12,9 @@ pub enum ModelFamily {
     /// Anima (CircleStone Labs): a Cosmos-Predict2 MiniTrainDIT with an LLM adapter
     /// (ComfyUI `image_model: anima`).
     Anima,
+    /// MOSS-Image (OpenMOSS): a 5B single-stream DiT conditioned on the last hidden state of
+    /// Qwen3.5-9B, with the FLUX.2 VAE (ComfyUI `image_model: moss_image`).
+    Moss,
 }
 
 impl ModelFamily {
@@ -19,6 +22,7 @@ impl ModelFamily {
         match self {
             Self::Krea2 => "Krea 2",
             Self::Anima => "Anima",
+            Self::Moss => "MOSS Image",
         }
     }
 }
@@ -36,7 +40,7 @@ pub struct Detection {
 }
 
 /// `(family, marker tensor, further required tensors)`, all relative to the prefix.
-const MARKERS: [(ModelFamily, &str, &[&str]); 2] = [
+const MARKERS: [(ModelFamily, &str, &[&str]); 3] = [
     (
         ModelFamily::Krea2,
         "txtfusion.projector.weight",
@@ -52,6 +56,18 @@ const MARKERS: [(ModelFamily, &str, &[&str]); 2] = [
             "blocks.0.mlp.layer1.weight",
             "x_embedder.proj.1.weight",
             "t_embedder.1.linear_1.weight",
+        ],
+    ),
+    // ComfyUI `detect_unet_config`: `shared_block_modulation.weight` with
+    // `layers.0.proj.ffn_up_gate.weight` is MOSS-Image. The official (diffusers) and the
+    // Comfy-Org files have no prefix; repacked files fuse q/k/v into `proj.qkv`.
+    (
+        ModelFamily::Moss,
+        "shared_block_modulation.weight",
+        &[
+            "layers.0.proj.ffn_up_gate.weight",
+            "video_embedder.weight",
+            "text_embedder.proj.weight",
         ],
     ),
 ];
@@ -134,6 +150,23 @@ mod tests {
             assert_eq!(d.prefix, prefix);
         }
         // Cosmos Predict2 without the adapter is not Anima.
+        assert_eq!(detect_diffusion_model(base[1..].iter().copied()), None);
+    }
+
+    #[test]
+    fn detects_moss() {
+        let base = [
+            "shared_block_modulation.weight",
+            "layers.0.proj.ffn_up_gate.weight",
+            "video_embedder.weight",
+            "text_embedder.proj.weight",
+        ];
+        for prefix in ["", "model.diffusion_model.", "diffusion_model."] {
+            let names: Vec<String> = base.iter().map(|n| format!("{prefix}{n}")).collect();
+            let d = detect_diffusion_model(names.iter().map(String::as_str)).unwrap();
+            assert_eq!(d.family, ModelFamily::Moss);
+            assert_eq!(d.prefix, prefix);
+        }
         assert_eq!(detect_diffusion_model(base[1..].iter().copied()), None);
     }
 }

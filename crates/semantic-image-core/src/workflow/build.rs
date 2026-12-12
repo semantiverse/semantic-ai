@@ -70,6 +70,8 @@ pub struct JobDescription {
     pub references: Option<RefDesc>,
     pub joint_refs: Option<JointRefDesc>,
     pub upscale: Option<UpscaleDesc>,
+    /// Skip-layer guidance on the negative branch (MOSS-Image), with cfg != 1.
+    pub uncond_skip: Option<crate::schedule::UncondSkip>,
     pub count: u32,
     pub options: JobOptions,
 }
@@ -108,6 +110,7 @@ pub mod ids {
     pub const SAVE: &str = "15";
     pub const MODEL_SAMPLING: &str = "20";
     pub const REF_ADAPTER: &str = "21";
+    pub const SKIP_LAYER_GUIDANCE: &str = "22";
     pub const REF_SET: &str = "30";
     pub const INIT_LOAD: &str = "40";
     pub const INIT_FIT: &str = "41";
@@ -197,7 +200,7 @@ pub fn request_graph(
         }
         if let Some(shift) = job.shift {
             let node = match family {
-                Some(ModelFamily::Anima) => {
+                Some(ModelFamily::Anima | ModelFamily::Moss) => {
                     Node::new(MODEL_SAMPLING, "ModelSamplingAuraFlow").with("shift", lit(shift))
                 }
                 _ => Node::new(MODEL_SAMPLING, "ModelSamplingFlux")
@@ -208,6 +211,18 @@ pub fn request_graph(
             };
             g.add(node.with("model", link(&model, 0)));
             model = MODEL_SAMPLING.to_string();
+        }
+        if let Some(s) = job.uncond_skip.as_ref().filter(|_| !job.unguided()) {
+            let layers: Vec<String> = s.layers.iter().map(|l| l.to_string()).collect();
+            g.add(
+                Node::new(SKIP_LAYER_GUIDANCE, "SkipLayerGuidanceDiTSimple")
+                    .with("model", link(&model, 0))
+                    .with("double_layers", lit(""))
+                    .with("single_layers", lit(layers.join(", ")))
+                    .with("start_percent", lit(s.start))
+                    .with("end_percent", lit(s.end)),
+            );
+            model = SKIP_LAYER_GUIDANCE.to_string();
         }
         if let (Some(r), Some(_)) = (&set.reference, &job.references) {
             g.add(
@@ -229,6 +244,7 @@ pub fn request_graph(
                     "type",
                     lit(match family {
                         Some(ModelFamily::Anima) => "stable_diffusion",
+                        Some(ModelFamily::Moss) => "moss_image",
                         _ => "krea2",
                     }),
                 ),
@@ -354,10 +370,16 @@ pub fn request_graph(
             }
             None => {
                 g.add(
-                    Node::new(LATENT, "EmptySD3LatentImage")
-                        .with("width", lit(first_size.0))
-                        .with("height", lit(first_size.1))
-                        .with("batch_size", lit(job.count)),
+                    Node::new(
+                        LATENT,
+                        match family {
+                            Some(ModelFamily::Moss) => "EmptyFlux2LatentImage",
+                            _ => "EmptySD3LatentImage",
+                        },
+                    )
+                    .with("width", lit(first_size.0))
+                    .with("height", lit(first_size.1))
+                    .with("batch_size", lit(job.count)),
                 );
                 LATENT
             }

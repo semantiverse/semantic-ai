@@ -34,6 +34,24 @@ pub fn krea2_prompt(prompt: &str) -> String {
     }
 }
 
+/// The chat template of MOSS-Image's text encoder: the Qwen3.5 template with
+/// `enable_thinking=True` and the generation prompt, which leaves an open think block
+/// (ComfyUI `MOSSImageTokenizer`, the official `encode_prompt`).
+pub const MOSS_TEMPLATE: &str = "<|im_start|>user\n{}<|im_end|>\n<|im_start|>assistant\n<think>\n";
+
+/// The text ComfyUI tokenizes for a MOSS-Image prompt: the prompt trimmed and put into
+/// [`MOSS_TEMPLATE`]; escaped parentheses `\(` / `\)` lose their backslash (prompt weights
+/// are disabled, as for Krea 2). A prompt that already starts with `<|im_start|>` is used as
+/// is. All tokens of the result condition the DiT (nothing is stripped).
+pub fn moss_prompt(prompt: &str) -> String {
+    let prompt = prompt.replace("\\)", ")").replace("\\(", "(");
+    if prompt.starts_with("<|im_start|>") {
+        prompt
+    } else {
+        MOSS_TEMPLATE.replace("{}", prompt.trim())
+    }
+}
+
 /// The index of the first token to keep from the encoded sequence: after the second
 /// `<|im_start|>` and the `user`, `\n` that follow it. For the Krea 2 template this is
 /// [`KREA2_TEMPLATE_PREFIX_TOKENS`]. Everything after it, including the `<|im_end|>\n
@@ -486,5 +504,19 @@ mod tests {
         assert_eq!(krea2_template_end(&[IM_START, USER, NEWLINE]), 0);
         assert_eq!(krea2_template_end(&[IM_START, 5, 6, 7]), 0);
         assert_eq!(krea2_template_end(&[1, 2]), 0);
+    }
+
+    #[test]
+    fn moss_template() {
+        assert_eq!(
+            moss_prompt("  A cat on a mat.  "),
+            "<|im_start|>user\nA cat on a mat.<|im_end|>\n<|im_start|>assistant\n<think>\n"
+        );
+        assert_eq!(
+            moss_prompt(""),
+            "<|im_start|>user\n<|im_end|>\n<|im_start|>assistant\n<think>\n"
+        );
+        assert_eq!(moss_prompt("<|im_start|>raw"), "<|im_start|>raw");
+        assert!(moss_prompt("a \\(b\\)").contains("a (b)"));
     }
 }

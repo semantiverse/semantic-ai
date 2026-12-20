@@ -549,6 +549,67 @@ async fn edits_modes_and_urls() {
 }
 
 #[tokio::test]
+async fn edits_inpaint_with_a_mask() {
+    let h = harness(2, None);
+    // A gradient image and a mask that is white (repaint) on its right half.
+    let image = png(64, 64, |x, y| [(x * 4) as u8, (y * 4) as u8, 90], None);
+    let mask = png(64, 64, |x, _| if x >= 32 { [255; 3] } else { [0; 3] }, None);
+    let (status, v) = call(
+        &h.app,
+        multipart(
+            &[
+                ("prompt", "p"),
+                ("size", "64x64"),
+                ("steps", "2"),
+                ("mask_blur", "0"),
+            ],
+            &[("image", image.clone()), ("mask", mask.clone())],
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(v["data"][0]["b64_json"].as_str().unwrap())
+        .unwrap();
+    let out = crate::input::decode_image(&bytes, 1 << 24, 1 << 24).unwrap();
+    let src = crate::input::decode_image(&image, 1 << 24, 1 << 24).unwrap();
+    assert_eq!((out.width, out.height), (64, 64));
+    // The unmasked half is the input, pixel for pixel; the masked half is regenerated.
+    let row = |img: &semantic_image_local::RgbImage, y: usize, x0: usize, x1: usize| {
+        img.data[(y * 64 + x0) * 3..(y * 64 + x1) * 3].to_vec()
+    };
+    for y in 0..64 {
+        assert_eq!(row(&out, y, 0, 32), row(&src, y, 0, 32), "row {y}");
+    }
+    assert!((0..64).any(|y| row(&out, y, 32, 64) != row(&src, y, 32, 64)));
+
+    // A mask of another aspect ratio, an empty mask and strength 0 are refused.
+    let wide = png(64, 16, |_, _| [255; 3], None);
+    let black = png(64, 64, |_, _| [0; 3], None);
+    for (fields, files, param) in [
+        (
+            vec![("prompt", "p")],
+            vec![("image", image.clone()), ("mask", wide)],
+            "mask",
+        ),
+        (
+            vec![("prompt", "p")],
+            vec![("image", image.clone()), ("mask", black)],
+            "mask",
+        ),
+        (
+            vec![("prompt", "p"), ("strength", "0")],
+            vec![("image", image.clone()), ("mask", mask.clone())],
+            "strength",
+        ),
+    ] {
+        let (status, v) = call(&h.app, multipart(&fields, &files)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{param}: {v}");
+        assert_eq!(error_of(&v).1, Some(param), "{v}");
+    }
+}
+
+#[tokio::test]
 async fn generation_parameters() {
     let h = harness(2, None);
     let ok = |body: &str| json_request("/v1/images/generations", body);

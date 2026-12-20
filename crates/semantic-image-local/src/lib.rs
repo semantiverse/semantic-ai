@@ -37,10 +37,10 @@ pub use model::{
     TextEncoder,
 };
 pub use pipeline::{
-    BoxDecoder, BoxDenoiser, BoxEncoder, BoxTextEncoder, CancelToken, DenoiseInputs,
-    GenerateRequest, InitImage, KeepLoaded, Krea2Loader, ModelLoader, ModelPaths, MultiRes,
-    MultiResMode, PipelineOptions, Preview, PreviewSink, Progress, SamplingPlan, Stage, Txt2Img,
-    detect_family, latent_preview, loader_for,
+    BoxDecoder, BoxDenoiser, BoxEncoder, BoxTextEncoder, CancelToken, DEFAULT_MASK_BLUR,
+    DenoiseInputs, GenerateRequest, InitImage, InpaintMask, KeepLoaded, Krea2Loader, ModelLoader,
+    ModelPaths, MultiRes, MultiResMode, PipelineOptions, Preview, PreviewSink, Progress,
+    SamplingPlan, Stage, Txt2Img, detect_family, latent_preview, loader_for,
 };
 pub use reference::{
     BoxVisionEncoder, ModelIds, RefCache, RefKv, ReferenceRecipe, VisionEncoder, VisionFeatures,

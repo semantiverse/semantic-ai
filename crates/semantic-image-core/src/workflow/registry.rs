@@ -306,6 +306,22 @@ pub static NODES: &[NodeSpec] = &[
          enter the denoiser.",
     ),
     node(
+        "ImageCompositeMasked",
+        Cat::Image,
+        &[
+            req("destination", Image),
+            req("source", Image),
+            def("x", Int, Def::Int(0)),
+            def("y", Int, Def::Int(0)),
+            def("resize_source", Bool, Def::Bool(false)),
+            opt("mask", Mask),
+        ],
+        &[Image],
+        "Inpainting: pastes the decoded image (source) into the init image (destination) \
+         through the mask, after the final VAEDecode, so that the unmasked area is the init \
+         image's pixels. x and y must be 0, resize_source false.",
+    ),
+    node(
         "ImageScale",
         Cat::Image,
         &[
@@ -429,7 +445,23 @@ pub static NODES: &[NodeSpec] = &[
         &[req("image", Str), opt("upload", Str)],
         &[Image, Mask],
         "An image attached to the request (or from --input-dir), by name; never a server \
-         path. The mask is not supported.",
+         path. The mask output is not supported: use LoadImageMask.",
+    ),
+    node(
+        "LoadImageMask",
+        Cat::Image,
+        &[
+            req("image", Str),
+            def(
+                "channel",
+                Enum(&["alpha", "red", "green", "blue"]),
+                Def::Str("alpha"),
+            ),
+            opt("upload", Str),
+        ],
+        &[Mask],
+        "A mask attached to the request, by name (1 = repaint). alpha: 1 - alpha, as ComfyUI; \
+         a color channel: its value. Only into SIFitMask.",
     ),
     node(
         "LoraLoader",
@@ -515,6 +547,19 @@ pub static NODES: &[NodeSpec] = &[
          images).",
     ),
     native(
+        "SIFitMask",
+        Cat::Image,
+        &[
+            req("mask", Mask),
+            req("width", Int),
+            req("height", Int),
+            def("blur", Int, Def::Int(0)),
+        ],
+        &[Mask],
+        "An inpainting mask fit like SIFitCover (the same center crop), then blurred by `blur` \
+         pixels (a soft edge for the composite).",
+    ),
+    native(
         "SIFitReference",
         Cat::Image,
         &[
@@ -572,6 +617,14 @@ pub static NODES: &[NodeSpec] = &[
             def("filename_prefix", Str, Def::Str("ComfyUI")),
         ],
         "An output.",
+    ),
+    node(
+        "SetLatentNoiseMask",
+        Cat::Latent,
+        &[req("samples", Latent), req("mask", Mask)],
+        &[Latent],
+        "Inpainting: the sampler regenerates only the masked area of the init latent \
+         (VAEEncode), the rest is kept at every step.",
     ),
     node(
         "SkipLayerGuidanceDiTSimple",
@@ -681,8 +734,11 @@ pub fn unsupported_hint(class: &str) -> Option<&'static str> {
             "use UpscaleModelLoader + ImageUpscaleWithModel after VAEDecode"
         } else if c.contains("QwenImageEdit") || c.contains("Kontext") {
             "use a reference mode"
-        } else if c.contains("ControlNet") || c.contains("IPAdapter") || c.contains("Mask") {
-            "ControlNet, IPAdapter and masks are not supported"
+        } else if c.contains("ControlNet") || c.contains("IPAdapter") {
+            "ControlNet and IPAdapter are not supported"
+        } else if c.contains("Mask") || c.contains("Inpaint") {
+            "inpainting: LoadImageMask → SIFitMask → SetLatentNoiseMask on the VAEEncode latent, \
+             and ImageCompositeMasked after VAEDecode"
         } else {
             return None;
         },

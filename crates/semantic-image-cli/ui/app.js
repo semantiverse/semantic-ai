@@ -351,6 +351,11 @@ function readForm() {
   } else if (state.initImage) {
     params.init_image = state.initImage;
     params.strength = Number($("strength").value);
+    const mask = exportMask();
+    if (mask) {
+      params.mask_image = mask;
+      params.mask_blur = Number($("mask-blur").value);
+    }
   }
   return params;
 }
@@ -401,9 +406,13 @@ function reuse(item) {
     syncReferenceSection();
   }
   if (p.init_image) {
-    setInitImage(p.init_image);
+    setInitImage(p.init_image, p.mask_image || null);
     $("strength").value = p.strength;
     $("strength-out").value = Number(p.strength).toFixed(2);
+    if (p.mask_blur != null) {
+      $("mask-blur").value = p.mask_blur;
+      $("mask-blur-out").value = p.mask_blur;
+    }
   } else {
     setInitImage(null);
   }
@@ -614,11 +623,163 @@ function addRefFiles(files) {
   renderRefs();
 }
 
-function setInitImage(dataUrl) {
+/// Sets the init image (or removes it with `null`); `mask` is an exported mask to restore
+/// (a black-and-white data URL), else the mask starts empty.
+function setInitImage(dataUrl, mask = null) {
   state.initImage = dataUrl;
   $("init-preview").hidden = !dataUrl;
-  $("init-img").src = dataUrl || "";
   if (!dataUrl) $("init-file").value = "";
+  const img = $("init-img");
+  img.onload = () => resetMask(img.naturalWidth, img.naturalHeight, mask);
+  img.src = dataUrl || "";
+  if (!dataUrl) resetMask(1, 1, null);
+}
+
+// ---------- inpainting mask ----------
+
+/// The mask is painted on a canvas over the init image (at most this many pixels on its
+/// longer side; the server resizes it to the image).
+const MASK_MAX_SIDE = 1536;
+const MASK_COLOR = "rgb(255, 40, 80)";
+
+function resetMask(width, height, restore) {
+  const canvas = $("mask-canvas");
+  const scale = Math.min(1, MASK_MAX_SIDE / Math.max(width, height));
+  canvas.width = Math.max(1, Math.round(width * scale));
+  canvas.height = Math.max(1, Math.round(height * scale));
+  state.maskPainted = false;
+  syncMaskUi();
+  if (!restore) return;
+  // An exported mask (white = repaint) back into strokes.
+  const image = new Image();
+  image.onload = () => {
+    const g = canvas.getContext("2d");
+    g.drawImage(image, 0, 0, canvas.width, canvas.height);
+    const data = g.getImageData(0, 0, canvas.width, canvas.height);
+    const px = data.data;
+    let any = false;
+    for (let i = 0; i < px.length; i += 4) {
+      const v = px[i];
+      px[i] = 255; px[i + 1] = 40; px[i + 2] = 80; px[i + 3] = v;
+      any ||= v > 0;
+    }
+    g.putImageData(data, 0, 0);
+    state.maskPainted = any;
+    syncMaskUi();
+  };
+  image.src = restore;
+}
+
+function syncMaskUi() {
+  $("mask-blur-box").hidden = !state.maskPainted;
+  $("mask-clear").disabled = !state.maskPainted;
+}
+
+function clearMask() {
+  const canvas = $("mask-canvas");
+  canvas.getContext("2d").clearRect(0, 0, canvas.width, canvas.height);
+  state.maskPainted = false;
+  syncMaskUi();
+}
+
+/// The painted mask as an opaque black-and-white PNG data URL (white = repaint), or `null`
+/// without strokes.
+function exportMask() {
+  if (!state.maskPainted) return null;
+  const src = $("mask-canvas");
+  const px = src.getContext("2d").getImageData(0, 0, src.width, src.height).data;
+  let any = false;
+  for (let i = 3; i < px.length; i += 4) {
+    if (px[i] > 0) { any = true; break; }
+  }
+  if (!any) return null;
+  const out = document.createElement("canvas");
+  out.width = src.width;
+  out.height = src.height;
+  const g = out.getContext("2d");
+  g.drawImage(src, 0, 0);
+  // The strokes' coverage in white, over black.
+  g.globalCompositeOperation = "source-in";
+  g.fillStyle = "#fff";
+  g.fillRect(0, 0, out.width, out.height);
+  g.globalCompositeOperation = "destination-over";
+  g.fillStyle = "#000";
+  g.fillRect(0, 0, out.width, out.height);
+  return out.toDataURL("image/png");
+}
+
+function initMask() {
+  const canvas = $("mask-canvas");
+  let last = null;
+  const point = (e) => {
+    const r = canvas.getBoundingClientRect();
+    return {
+      x: ((e.clientX - r.left) / r.width) * canvas.width,
+      y: ((e.clientY - r.top) / r.height) * canvas.height,
+      scale: canvas.width / r.width,
+    };
+  };
+  const stroke = (from, to) => {
+    const g = canvas.getContext("2d");
+    g.globalCompositeOperation = $("mask-erase").checked ? "destination-out" : "source-over";
+    g.strokeStyle = MASK_COLOR;
+    g.fillStyle = MASK_COLOR;
+    g.lineCap = "round";
+    g.lineJoin = "round";
+    g.lineWidth = Number($("mask-brush").value) * to.scale;
+    g.beginPath();
+    if (from) {
+      g.moveTo(from.x, from.y);
+      g.lineTo(to.x, to.y);
+      g.stroke();
+    } else {
+      g.arc(to.x, to.y, g.lineWidth / 2, 0, Math.PI * 2);
+      g.fill();
+    }
+    if (!$("mask-erase").checked && !state.maskPainted) {
+      state.maskPainted = true;
+      syncMaskUi();
+    }
+  };
+  canvas.addEventListener("pointerdown", (e) => {
+    if (e.button !== 0) return;
+    e.preventDefault();
+    try { canvas.setPointerCapture(e.pointerId); } catch { /* synthetic pointers */ }
+    last = point(e);
+    stroke(null, last);
+  });
+  canvas.addEventListener("pointermove", (e) => {
+    if (!last) return;
+    const p = point(e);
+    stroke(last, p);
+    last = p;
+  });
+  const end = () => { last = null; };
+  canvas.addEventListener("pointerup", end);
+  canvas.addEventListener("pointercancel", end);
+  $("mask-clear").addEventListener("click", clearMask);
+  $("mask-blur").addEventListener("input", () => {
+    $("mask-blur-out").value = $("mask-blur").value;
+  });
+}
+
+/// Uses a generated image as the init image (to inpaint or transform it).
+async function editImage(item) {
+  const blob = await (await fetch(item.url)).blob();
+  const dataUrl = await new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(reader.result);
+    reader.onerror = () => reject(reader.error);
+    reader.readAsDataURL(blob);
+  });
+  // The settings of the image, at its generated size (`reuse`), without upscaling again: the
+  // kept area then stays the same pixels.
+  reuse(item);
+  $("upscale").value = "none";
+  syncUpscale();
+  setInitImage(dataUrl);
+  $("init-box").open = true;
+  $("init-box").scrollIntoView({ behavior: "smooth", block: "start" });
 }
 
 function showError(text) {
@@ -1103,7 +1264,12 @@ function showInViewer(item) {
     rows.push(["LoRA", `${name} × ${strength ?? 1}`]);
   }
   if (p.reference_images) rows.push(["References", p.reference_images.length]);
-  if (p.init_image) rows.push(["Init image", `strength ${Number(p.strength).toFixed(2)}`]);
+  if (p.init_image) {
+    rows.push([
+      p.mask_image ? "Inpainting" : "Init image",
+      `strength ${Number(p.strength).toFixed(2)}${p.mask_image ? `, edge blur ${p.mask_blur ?? 8} px` : ""}`,
+    ]);
+  }
   if (p.upscale) {
     const up = (state.config.upscalers || []).find((u) => u.id === p.upscale_model);
     rows.push(["Upscaled", `${p.upscale.replace("x", "×")} from ${p.size.replace("x", "×")}${up ? ` (${up.name})` : ""}`]);
@@ -1216,6 +1382,7 @@ function init() {
     reader.readAsDataURL(file);
   });
   $("init-clear").addEventListener("click", () => setInitImage(null));
+  initMask();
   $("ref-file").addEventListener("change", () => addRefFiles($("ref-file").files));
   initCrop();
   $("clear").addEventListener("click", clearAll);
@@ -1232,6 +1399,11 @@ function init() {
     const item = state.viewing;
     closeViewer();
     if (item) reuse(item);
+  });
+  $("viewer-edit").addEventListener("click", () => {
+    const item = state.viewing;
+    closeViewer();
+    if (item) editImage(item).catch((e) => showError(`Could not use the image: ${e.message || e}`));
   });
   $("viewer-remove").addEventListener("click", removeFromViewer);
   $("viewer-copy").addEventListener("click", async () => {

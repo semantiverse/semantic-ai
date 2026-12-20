@@ -209,6 +209,51 @@
     },
     {
       "category": "image",
+      "class": "ImageCompositeMasked",
+      "doc": "Inpainting: pastes the decoded image (source) into the init image (destination) through the mask, after the final VAEDecode, so that the unmasked area is the init image's pixels. x and y must be 0, resize_source false.",
+      "inputs": [
+        {
+          "name": "destination",
+          "required": true,
+          "type": "IMAGE"
+        },
+        {
+          "name": "source",
+          "required": true,
+          "type": "IMAGE"
+        },
+        {
+          "default": 0,
+          "name": "x",
+          "required": true,
+          "type": "INT"
+        },
+        {
+          "default": 0,
+          "name": "y",
+          "required": true,
+          "type": "INT"
+        },
+        {
+          "default": false,
+          "name": "resize_source",
+          "required": true,
+          "type": "BOOLEAN"
+        },
+        {
+          "name": "mask",
+          "required": false,
+          "type": "MASK"
+        }
+      ],
+      "native": false,
+      "output_node": false,
+      "outputs": [
+        "IMAGE"
+      ]
+    },
+    {
+      "category": "image",
       "class": "ImageScale",
       "doc": "CPU resize, on inputs and outputs (our resize: pixels may differ slightly from ComfyUI's). After an upscale model, folded into its factor.",
       "inputs": [
@@ -641,7 +686,7 @@
     {
       "category": "image",
       "class": "LoadImage",
-      "doc": "An image attached to the request (or from --input-dir), by name; never a server path. The mask is not supported.",
+      "doc": "An image attached to the request (or from --input-dir), by name; never a server path. The mask output is not supported: use LoadImageMask.",
       "inputs": [
         {
           "name": "image",
@@ -658,6 +703,40 @@
       "output_node": false,
       "outputs": [
         "IMAGE",
+        "MASK"
+      ]
+    },
+    {
+      "category": "image",
+      "class": "LoadImageMask",
+      "doc": "A mask attached to the request, by name (1 = repaint). alpha: 1 - alpha, as ComfyUI; a color channel: its value. Only into SIFitMask.",
+      "inputs": [
+        {
+          "name": "image",
+          "required": true,
+          "type": "STRING"
+        },
+        {
+          "default": "alpha",
+          "name": "channel",
+          "required": true,
+          "type": "COMBO",
+          "values": [
+            "alpha",
+            "red",
+            "green",
+            "blue"
+          ]
+        },
+        {
+          "name": "upload",
+          "required": false,
+          "type": "STRING"
+        }
+      ],
+      "native": false,
+      "output_node": false,
+      "outputs": [
         "MASK"
       ]
     },
@@ -910,6 +989,39 @@
     },
     {
       "category": "image",
+      "class": "SIFitMask",
+      "doc": "An inpainting mask fit like SIFitCover (the same center crop), then blurred by `blur` pixels (a soft edge for the composite).",
+      "inputs": [
+        {
+          "name": "mask",
+          "required": true,
+          "type": "MASK"
+        },
+        {
+          "name": "width",
+          "required": true,
+          "type": "INT"
+        },
+        {
+          "name": "height",
+          "required": true,
+          "type": "INT"
+        },
+        {
+          "default": 0,
+          "name": "blur",
+          "required": true,
+          "type": "INT"
+        }
+      ],
+      "native": true,
+      "output_node": false,
+      "outputs": [
+        "MASK"
+      ]
+    },
+    {
+      "category": "image",
       "class": "SIFitReference",
       "doc": "A joint reference latent's image: its own size scaled down to max_pixels / count, then fit-covered.",
       "inputs": [
@@ -1073,6 +1185,28 @@
       "native": false,
       "output_node": true,
       "outputs": []
+    },
+    {
+      "category": "latent",
+      "class": "SetLatentNoiseMask",
+      "doc": "Inpainting: the sampler regenerates only the masked area of the init latent (VAEEncode), the rest is kept at every step.",
+      "inputs": [
+        {
+          "name": "samples",
+          "required": true,
+          "type": "LATENT"
+        },
+        {
+          "name": "mask",
+          "required": true,
+          "type": "MASK"
+        }
+      ],
+      "native": false,
+      "output_node": false,
+      "outputs": [
+        "LATENT"
+      ]
     },
     {
       "category": "model",

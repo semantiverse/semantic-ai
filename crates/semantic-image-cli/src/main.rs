@@ -315,6 +315,17 @@ struct GenerateArgs {
     #[arg(long, default_value_t = 0.6, requires = "init_image")]
     strength: f32,
 
+    /// Inpainting: a mask of the init image (its aspect ratio); only the masked area is
+    /// regenerated, the rest is kept pixel for pixel. Transparent pixels (alpha 0) of a mask
+    /// with transparency are repainted, or white ones of an opaque mask. `--strength 1`
+    /// regenerates the masked area from pure noise.
+    #[arg(long, requires = "init_image")]
+    mask: Option<PathBuf>,
+
+    /// Inpainting: the blur of the mask's edge in pixels (a soft seam).
+    #[arg(long, default_value_t = semantic_image_local::DEFAULT_MASK_BLUR, requires = "mask")]
+    mask_blur: u32,
+
     /// A photo of the character (PNG or JPEG) for a reference mode such as
     /// `krea2turbo-reference`: one character; repeat for more views of the same character (up
     /// to 3, in order; more than one is experimental). Append `#crop=x,y,width,height` to use
@@ -1024,7 +1035,8 @@ fn request(args: &GenerateArgs, preset: &presets::Preset) -> Result<GenerateRequ
             })
         }
     };
-    let multires = multires.filter(|m| m.steps > 0);
+    // Inpainting runs in one pass (no multi-resolution sampling).
+    let multires = multires.filter(|m| m.steps > 0 && args.mask.is_none());
     if args.cfg_until.is_some_and(|f| !(0.0..=1.0).contains(&f)) {
         bail!("--cfg-until must be in 0..=1");
     }
@@ -1034,6 +1046,19 @@ fn request(args: &GenerateArgs, preset: &presets::Preset) -> Result<GenerateRequ
             strength: args.strength,
         }),
         None => None,
+    };
+    let mask = match (&args.mask, &init_image) {
+        (Some(path), Some(init)) => {
+            let bytes =
+                std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
+            let image = input::decode_mask(&bytes, 64 << 20, init.image.width, init.image.height)
+                .with_context(|| format!("mask {}", path.display()))?;
+            Some(semantic_image_local::InpaintMask {
+                image,
+                blur: args.mask_blur,
+            })
+        }
+        _ => None,
     };
     let references = args
         .reference_images
@@ -1080,6 +1105,7 @@ fn request(args: &GenerateArgs, preset: &presets::Preset) -> Result<GenerateRequ
         shift: args.shift.or(preset.shift),
         multires,
         init_image,
+        mask,
         references,
         terminal: match args.eval_last_step {
             true => TerminalStep::Evaluate,

@@ -168,6 +168,42 @@ impl Run<'_, '_> {
                 };
                 self.set(*out, v);
             }
+            Op::Mask { input, fit, out } => {
+                let rgb = match take(&self.slots, *input)? {
+                    Value::Image(i) => i.clone(),
+                    Value::Input(i) => i
+                        .rgb()
+                        .cloned()
+                        .ok_or_else(|| Error::invalid_input("a mask needs an RGB image"))?,
+                    other => {
+                        return Err(Error::invalid_input(format!(
+                            "a mask needs an image, got {}",
+                            other.kind()
+                        )));
+                    }
+                };
+                self.set(*out, Value::Mask(pixel::fit_mask(&rgb, fit)?));
+            }
+            Op::Composite {
+                images,
+                destination,
+                mask,
+                out,
+            } => {
+                let Value::Images(input) = take(&self.slots, *images)?.clone() else {
+                    return Err(Error::invalid_input("expected images"));
+                };
+                let dst = pixels_of(take(&self.slots, *destination)?)?;
+                let Value::Mask(m) = take(&self.slots, *mask)? else {
+                    return Err(Error::invalid_input("expected a mask"));
+                };
+                let m = m.clone();
+                let result = input
+                    .iter()
+                    .map(|img| pixel::composite(img, &dst, &m))
+                    .collect::<Result<Vec<_>>>()?;
+                self.set(*out, Value::Images(result));
+            }
             Op::EncodeText {
                 prompt,
                 negative,
@@ -250,12 +286,25 @@ impl Run<'_, '_> {
                 spec,
                 cond,
                 init,
+                mask,
                 joint_refs,
                 references,
                 count,
                 out,
             } => {
                 let req = request_of(spec);
+                let mask = match mask {
+                    Some(s) => match take(&self.slots, *s)? {
+                        Value::Mask(m) => Some(m.clone()),
+                        other => {
+                            return Err(Error::invalid_input(format!(
+                                "expected a mask, got {}",
+                                other.kind()
+                            )));
+                        }
+                    },
+                    None => None,
+                };
                 let Value::Cond(c, u) = take(&self.slots, *cond)?.clone() else {
                     return Err(Error::invalid_input("expected conditioning"));
                 };
@@ -294,6 +343,7 @@ impl Run<'_, '_> {
                     cond: &c,
                     uncond: u.as_ref(),
                     init_latent: init_latent.as_ref(),
+                    mask: mask.as_ref(),
                     ref_latents: &ref_latents,
                     references: refs.as_ref(),
                 };

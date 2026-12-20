@@ -718,6 +718,14 @@ fn scenarios() -> Vec<(&'static str, JobDescription)> {
     let init = |s| build::InitDesc {
         input: "init".into(),
         strength: s,
+        mask: None,
+    };
+    let inpaint = |s| build::InitDesc {
+        mask: Some(build::MaskDesc {
+            input: "mask".into(),
+            blur: 8,
+        }),
+        ..init(s)
     };
     vec![
         ("txt2img", base_job()),
@@ -780,6 +788,22 @@ fn scenarios() -> Vec<(&'static str, JobDescription)> {
                 ..base_job()
             },
         ),
+        (
+            "inpaint n=2 upscale",
+            JobDescription {
+                init: Some(inpaint(0.8)),
+                count: 2,
+                upscale: Some(build::UpscaleDesc { factor: 2 }),
+                ..base_job()
+            },
+        ),
+        (
+            "inpaint strength 1",
+            JobDescription {
+                init: Some(inpaint(1.0)),
+                ..base_job()
+            },
+        ),
     ]
 }
 
@@ -828,7 +852,13 @@ fn builder_snapshots_round_trips_and_fusion() {
                 denoise_total(job.steps, s.denoise.unwrap()),
                 denoise_total(job.steps, i.strength)
             ),
-            (i, _) => assert_eq!(s.denoise, i.as_ref().map(|i| i.strength), "{name}"),
+            (i, _) => assert_eq!(
+                s.denoise,
+                i.as_ref()
+                    .map(|i| i.strength)
+                    .filter(|&d| d as f64 <= 0.9999),
+                "{name}"
+            ),
         }
         let negative = ops.ops.iter().find_map(|o| match &o.op {
             Op::EncodeText { negative, .. } => Some(negative.clone()),
@@ -837,6 +867,21 @@ fn builder_snapshots_round_trips_and_fusion() {
         assert_eq!(
             negative,
             Some((!job.unguided()).then(|| "blurry".to_string()))
+        );
+        let inpaint = job.init.as_ref().is_some_and(|i| i.mask.is_some());
+        let sample_mask = ops.ops.iter().find_map(|o| match &o.op {
+            Op::Sample { init, mask, .. } => Some((init.is_some(), mask.is_some())),
+            _ => None,
+        });
+        assert_eq!(
+            sample_mask,
+            Some((job.init.is_some(), inpaint)),
+            "{name}: the init latent and the mask"
+        );
+        assert_eq!(
+            ops.ops.iter().any(|o| matches!(o.op, Op::Composite { .. })),
+            inpaint,
+            "{name}"
         );
         if let Some(u) = &job.upscale {
             assert!(
@@ -963,6 +1008,7 @@ fn binding_parameters() {
         init: Some(build::InitDesc {
             input: "init".into(),
             strength: 0.5,
+            mask: None,
         }),
         multires: Some(build::MultiResDesc {
             width: 640,
@@ -1070,4 +1116,130 @@ fn moss_uncond_skip_round_trip() {
     // Not for Krea 2.
     let g = build::request_graph(&job, &base_set(), Some(ModelFamily::Krea2));
     assert!(compile_err(&g).has(Code::FamilyMismatch));
+}
+
+#[test]
+fn inpainting_fuses_mask_sample_and_composite() {
+    let job = JobDescription {
+        init: Some(build::InitDesc {
+            input: "init".into(),
+            strength: 0.7,
+            mask: Some(build::MaskDesc {
+                input: "mask".into(),
+                blur: 6,
+            }),
+        }),
+        ..base_job()
+    };
+    let g = build::request_graph(&job, &base_set(), Some(ModelFamily::Krea2));
+    let (ops, _) = compile_ok(&g);
+    assert!(
+        ops.summary().starts_with("inpainting (denoise 0.7)"),
+        "{}",
+        ops.summary()
+    );
+    let mut names = ops.input_names();
+    names.sort();
+    assert_eq!(names, ["init", "mask"]);
+    let find = |f: &dyn Fn(&Op) -> bool| ops.ops.iter().position(|o| f(&o.op)).unwrap();
+    let mask_op = find(&|o| matches!(o, Op::Mask { .. }));
+    let Op::Mask { fit, out: mask, .. } = &ops.ops[mask_op].op else {
+        unreachable!()
+    };
+    assert_eq!(
+        *fit,
+        MaskFit {
+            channel: 0,
+            width: job.width,
+            height: job.height,
+            blur: 6
+        }
+    );
+    let Op::EncodeImages { inputs, .. } =
+        &ops.ops[find(&|o| matches!(o, Op::EncodeImages { .. }))].op
+    else {
+        unreachable!()
+    };
+    let fit_image = inputs[0];
+    let Op::Sample { init, mask: m, .. } = &ops.ops[find(&|o| matches!(o, Op::Sample { .. }))].op
+    else {
+        unreachable!()
+    };
+    assert!(init.is_some());
+    assert_eq!(*m, Some(*mask));
+    let decode = find(&|o| matches!(o, Op::Decode { .. }));
+    assert!(matches!(
+        ops.ops[decode].op,
+        Op::Decode { stream: false, .. }
+    ));
+    let composite = find(&|o| matches!(o, Op::Composite { .. }));
+    assert!(composite > decode);
+    let Op::Composite {
+        destination,
+        mask: cm,
+        ..
+    } = &ops.ops[composite].op
+    else {
+        unreachable!()
+    };
+    // The composite pastes into the same fit pixels the encoder took, with the same mask.
+    assert_eq!((*destination, *cm), (fit_image, *mask));
+}
+
+#[test]
+fn inpainting_errors() {
+    let job = JobDescription {
+        init: Some(build::InitDesc {
+            input: "init".into(),
+            strength: 0.7,
+            mask: Some(build::MaskDesc {
+                input: "mask".into(),
+                blur: 0,
+            }),
+        }),
+        ..base_job()
+    };
+    let set = base_set();
+    // Alpha masks are refused with a hint.
+    let mut g = build::request_graph(&job, &set, Some(ModelFamily::Krea2));
+    g.node_mut(build::ids::MASK_LOAD)
+        .unwrap()
+        .inputs
+        .insert("channel".into(), Input::lit("alpha"));
+    let d = compile_err(&g);
+    assert!(d.to_string().contains("alpha masks"), "{d}");
+    // A mask of another size.
+    let mut g = build::request_graph(&job, &set, Some(ModelFamily::Krea2));
+    g.node_mut(build::ids::MASK_FIT)
+        .unwrap()
+        .inputs
+        .insert("width".into(), Input::lit(512));
+    let d = compile_err(&g);
+    assert!(d.to_string().contains("mask must be fit"), "{d}");
+    // Multi-resolution inpainting.
+    let mut mr = job.clone();
+    mr.multires = Some(build::MultiResDesc {
+        width: 640,
+        height: 480,
+        steps: 6,
+        mode: MultiResMode::Renoise,
+        upscale: LatentUpscale::Bicubic,
+    });
+    let g = build::request_graph(&mr, &set, Some(ModelFamily::Krea2));
+    let d = compile_err(&g);
+    assert!(d.to_string().contains("multi-resolution"), "{d}");
+    // A noise mask on an empty latent.
+    let mut g = build::request_graph(&job, &set, Some(ModelFamily::Krea2));
+    g.add(
+        Node::new(build::ids::LATENT, "EmptySD3LatentImage")
+            .with("width", Input::lit(job.width))
+            .with("height", Input::lit(job.height))
+            .with("batch_size", Input::lit(1)),
+    );
+    g.node_mut(build::ids::NOISE_MASK)
+        .unwrap()
+        .inputs
+        .insert("samples".into(), Input::link(build::ids::LATENT, 0));
+    let d = compile_err(&g);
+    assert!(d.to_string().contains("needs an init image"), "{d}");
 }

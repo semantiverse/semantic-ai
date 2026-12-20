@@ -906,6 +906,13 @@ impl<'a> Fuser<'a> {
         let start_size;
         let mut source = self.need(first, "latent_image")?.0;
         self.use_node(source);
+        // Inpainting: SetLatentNoiseMask on the init latent (before or after the repeat).
+        let mut noise_mask: Option<(&'a TypedNode, u32)> = None;
+        if source.class == "SetLatentNoiseMask" {
+            noise_mask = Some(self.need(source, "mask")?);
+            source = self.need(source, "samples")?.0;
+            self.use_node(source);
+        }
         if source.class == "RepeatLatentBatch" {
             let amount = source.i64("amount");
             if !(1..=64).contains(&amount) {
@@ -915,6 +922,11 @@ impl<'a> Fuser<'a> {
             count = amount as u32;
             source = self.need(source, "samples")?.0;
             self.use_node(source);
+            if source.class == "SetLatentNoiseMask" && noise_mask.is_none() {
+                noise_mask = Some(self.need(source, "mask")?);
+                source = self.need(source, "samples")?.0;
+                self.use_node(source);
+            }
             if source.class != "VAEEncode" {
                 self.unsupported(
                     source,
@@ -978,6 +990,28 @@ impl<'a> Fuser<'a> {
             }
         }
         let start_size = start_size.expect("set above");
+        if noise_mask.is_some() {
+            if init_node.is_none() {
+                self.unsupported(
+                    first,
+                    Some("latent_image"),
+                    "SetLatentNoiseMask needs an init image latent (VAEEncode)",
+                );
+                return Err(());
+            }
+            if pair.is_some() {
+                self.unsupported(
+                    first,
+                    Some("latent_image"),
+                    "inpainting with multi-resolution sampling: not supported",
+                );
+                return Err(());
+            }
+            if b.class != "KSampler" {
+                self.unsupported(b, None, "inpainting with KSamplerAdvanced: use KSampler");
+                return Err(());
+            }
+        }
 
         // The schedule: KSampler denoise, or the KSamplerAdvanced range(s).
         let mut steps = steps_b as u32;
@@ -1002,7 +1036,8 @@ impl<'a> Fuser<'a> {
                 }
                 if init_node.is_some() {
                     denoise = (d as f64 <= 0.9999).then_some(d);
-                    if denoise.is_none() {
+                    // With a mask, denoise 1 still keeps the unmasked area.
+                    if denoise.is_none() && noise_mask.is_none() {
                         self.err(
                             b.diag(
                                 Code::Ignored,
@@ -1374,7 +1409,8 @@ impl<'a> Fuser<'a> {
 
         // VAE encoder inputs: the init image, then the joint reference images.
         let mut enc_inputs = vec![];
-        if let (Some((px, slot)), Some(_)) = (init_node, denoise) {
+        let keep_init = denoise.is_some() || noise_mask.is_some();
+        if let (Some((px, slot)), true) = (init_node, keep_init) {
             enc_inputs.push(self.init_image(
                 px,
                 slot,
@@ -1400,7 +1436,7 @@ impl<'a> Fuser<'a> {
         let mut joint_refs = vec![];
         if !enc_inputs.is_empty() {
             let outs: Vec<SlotId> = enc_inputs.iter().map(|_| self.slot()).collect();
-            if denoise.is_some() && init_node.is_some() {
+            if keep_init && init_node.is_some() {
                 init = Some(outs[0]);
                 joint_refs = outs[1..].to_vec();
             } else {
@@ -1415,6 +1451,10 @@ impl<'a> Fuser<'a> {
                 origin,
             );
         }
+        let mask = match noise_mask {
+            Some((n, slot)) => Some(self.mask(n, slot, size)?),
+            None => None,
+        };
         let out = self.slot();
         let mut origin = vec![];
         if let Some((a, _)) = pair {
@@ -1426,6 +1466,7 @@ impl<'a> Fuser<'a> {
                 spec,
                 cond,
                 init,
+                mask,
                 joint_refs,
                 references,
                 count,
@@ -1433,6 +1474,89 @@ impl<'a> Fuser<'a> {
             },
             origin,
         );
+        Ok(out)
+    }
+
+    /// An inpainting mask: `SIFitMask` (to the sampler's size) on `LoadImageMask` (each
+    /// node's slot made once).
+    fn mask(&mut self, n: &'a TypedNode, slot: u32, size: (u32, u32)) -> R<SlotId> {
+        if let Some(s) = self.images.get(&(n.id.clone(), slot)).copied() {
+            self.use_node(n);
+            return Ok(s);
+        }
+        self.use_node(n);
+        if n.class != "SIFitMask" {
+            self.unsupported(
+                n,
+                None,
+                "an inpainting mask must be fit to the image size by SIFitMask (on \
+                 LoadImageMask)",
+            );
+            return Err(());
+        }
+        let (w, h) = self.check_size(n, "width", n.i64("width"), n.i64("height"))?;
+        if (w, h) != size {
+            self.bad_value(
+                n,
+                "width",
+                format!(
+                    "the mask must be fit to the image size {}x{}",
+                    size.0, size.1
+                ),
+            );
+            return Err(());
+        }
+        let blur = n.i64("blur");
+        if !(0..=256).contains(&blur) {
+            self.bad_value(n, "blur", "blur must be in 0..=256");
+            return Err(());
+        }
+        let (src, _) = self.need(n, "mask")?;
+        self.use_node(src);
+        if src.class != "LoadImageMask" {
+            self.unsupported(src, None, "SIFitMask's mask must come from LoadImageMask");
+            return Err(());
+        }
+        let channel = match src.str("channel") {
+            "red" => 0,
+            "green" => 1,
+            "blue" => 2,
+            "alpha" => {
+                self.unsupported(
+                    src,
+                    Some("channel"),
+                    "alpha masks are not supported: attach a white-on-black mask image \
+                     (white = repaint) and use channel red",
+                );
+                return Err(());
+            }
+            other => {
+                self.bad_value(src, "channel", format!("unknown channel {other:?}"));
+                return Err(());
+            }
+        };
+        let name = src.str("image").to_string();
+        if name.is_empty() {
+            self.bad_value(src, "image", "a mask image name is required");
+            return Err(());
+        }
+        let input = self.slot();
+        self.emit(Op::LoadInput { name, out: input }, vec![src.id.clone()]);
+        let out = self.slot();
+        self.emit(
+            Op::Mask {
+                input,
+                fit: MaskFit {
+                    channel,
+                    width: w,
+                    height: h,
+                    blur: blur as u32,
+                },
+                out,
+            },
+            vec![n.id.clone()],
+        );
+        self.images.insert((n.id.clone(), slot), out);
         Ok(out)
     }
 
@@ -1599,7 +1723,10 @@ impl Fuser<'_> {
                 self.use_node(loader);
                 let name = self.file_input(loader, "model_name")?;
                 let (dec, _) = self.need(anchor, "image")?;
-                if !matches!(dec.class.as_str(), "VAEDecode" | "VAEDecodeTiled") {
+                if !matches!(
+                    dec.class.as_str(),
+                    "VAEDecode" | "VAEDecodeTiled" | "ImageCompositeMasked"
+                ) {
                     self.unsupported(
                         anchor,
                         Some("image"),
@@ -1621,7 +1748,7 @@ impl Fuser<'_> {
                 self.upscaler = Some(name);
                 dec
             }
-            "VAEDecode" | "VAEDecodeTiled" => anchor,
+            "VAEDecode" | "VAEDecodeTiled" | "ImageCompositeMasked" => anchor,
             "LoadImage" => {
                 self.unsupported(
                     anchor,
@@ -1641,6 +1768,41 @@ impl Fuser<'_> {
                 self.err(d);
                 return Err(());
             }
+        };
+        // Inpainting: the composite of the decoded image into the init image.
+        let mut composite = None;
+        let decode = match decode.class.as_str() {
+            "ImageCompositeMasked" => {
+                self.use_node(decode);
+                if decode.i64("x") != 0 || decode.i64("y") != 0 {
+                    self.bad_value(decode, "x", "x and y must be 0 (the images have one size)");
+                    return Err(());
+                }
+                if decode.lit("resize_source").and_then(|l| l.as_bool()) == Some(true) {
+                    self.bad_value(decode, "resize_source", "resize_source must be false");
+                    return Err(());
+                }
+                if self.src(decode, "mask").is_none() {
+                    self.unsupported(
+                        decode,
+                        Some("mask"),
+                        "ImageCompositeMasked needs a mask (SIFitMask)",
+                    );
+                    return Err(());
+                }
+                let (src, _) = self.need(decode, "source")?;
+                if !matches!(src.class.as_str(), "VAEDecode" | "VAEDecodeTiled") {
+                    self.unsupported(
+                        decode,
+                        Some("source"),
+                        "ImageCompositeMasked is only supported on the final VAEDecode",
+                    );
+                    return Err(());
+                }
+                composite = Some(decode);
+                src
+            }
+            _ => decode,
         };
         self.use_node(decode);
         if decode.class == "VAEDecodeTiled" {
@@ -1751,11 +1913,51 @@ impl Fuser<'_> {
             Op::Decode {
                 latents,
                 out: decoded,
-                stream: stream && upscale.is_none(),
+                stream: stream && upscale.is_none() && composite.is_none(),
             },
             vec![decode.id.clone()],
         );
         let mut images = decoded;
+        if let Some(c) = composite {
+            let Some(spec) = self.ops.iter().find_map(|o| match &o.op {
+                Op::Sample {
+                    spec,
+                    mask: Some(m),
+                    ..
+                } => Some((spec.width, spec.height, *m)),
+                _ => None,
+            }) else {
+                self.unsupported(
+                    c,
+                    None,
+                    "ImageCompositeMasked needs an inpainting sampler (SetLatentNoiseMask)",
+                );
+                return Err(());
+            };
+            let (mn, ms) = self.need(c, "mask")?;
+            let mask = self.mask(mn, ms, (spec.0, spec.1))?;
+            if mask != spec.2 {
+                self.unsupported(
+                    c,
+                    Some("mask"),
+                    "the composite must use the sampler's mask (SetLatentNoiseMask's)",
+                );
+                return Err(());
+            }
+            let (dn, ds) = self.need(c, "destination")?;
+            let destination = self.image(dn, ds)?;
+            let out = self.slot();
+            self.emit(
+                Op::Composite {
+                    images,
+                    destination,
+                    mask,
+                    out,
+                },
+                vec![c.id.clone()],
+            );
+            images = out;
+        }
         if let Some((_, fold)) = upscale {
             let factor = match fold {
                 None => self

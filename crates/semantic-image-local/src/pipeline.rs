@@ -180,6 +180,21 @@ pub struct InitImage {
     pub strength: f32,
 }
 
+/// An inpainting mask for the init image: only where it is white is the image regenerated;
+/// elsewhere the result is the init image's pixels (pasted back after decoding, through the
+/// blurred mask).
+#[derive(Debug, Clone, PartialEq)]
+pub struct InpaintMask {
+    /// Gray (the red channel is read), white = repaint; the init image's size, so that it
+    /// is fit (center-cropped and resized) exactly like it.
+    pub image: RgbImage,
+    /// The blur of the mask's edge in pixels (a soft seam), at the output size.
+    pub blur: u32,
+}
+
+/// The default [`InpaintMask::blur`].
+pub const DEFAULT_MASK_BLUR: u32 = 8;
+
 /// One image to generate.
 #[derive(Debug, Clone, PartialEq)]
 pub struct GenerateRequest {
@@ -200,6 +215,9 @@ pub struct GenerateRequest {
     pub multires: Option<MultiRes>,
     /// img2img: start from this image instead of pure noise.
     pub init_image: Option<InitImage>,
+    /// Inpainting (with [`Self::init_image`]): regenerate only the masked area. The strength
+    /// may then be 1 (the masked area from pure noise).
+    pub mask: Option<InpaintMask>,
     /// Reference views for character consistency, in order (`REFERENCE_PLAN.md`; needs a
     /// model set with a [`crate::ReferenceRecipe`]). Decoded and oriented RGB.
     pub references: Vec<crate::reference::ReferenceImage>,
@@ -249,6 +267,7 @@ impl Default for GenerateRequest {
             shift: None,
             multires: None,
             init_image: None,
+            mask: None,
             references: Vec::new(),
             ref_images: Vec::new(),
             ref_method: RefMethod::default(),
@@ -268,6 +287,11 @@ impl GenerateRequest {
     /// negative prompt.
     pub fn unguided(&self) -> bool {
         (self.cfg as f64 - 1.0).abs() <= 1e-9
+    }
+
+    /// Whether this is an inpainting request (an init image with a mask).
+    pub fn inpainting(&self) -> bool {
+        self.mask.is_some() && self.init_image.as_ref().is_some_and(|i| i.strength > 0.0)
     }
 
     /// The img2img strength if it is below 1 (ComfyUI ignores the image above 0.9999).
@@ -904,6 +928,9 @@ pub struct DenoiseInputs<'a> {
     pub uncond: Option<&'a Cond>,
     /// img2img: the init latent at the first stage's resolution.
     pub init_latent: Option<&'a Tensor>,
+    /// Inpainting: the mask in pixels, `[1, 1, H, W]` in `[0, 1]` (1 = repaint), with
+    /// `init_latent`. Outside it the latent is kept at the init latent at every step.
+    pub mask: Option<&'a Tensor>,
     pub ref_latents: &'a [Tensor],
     /// Reference views: the cached K/V, or the latents to prefill it from.
     pub references: Option<&'a ReferenceInputs>,
@@ -1394,6 +1421,32 @@ impl Txt2Img {
                 init.strength
             )));
         }
+        if let Some(mask) = &req.mask {
+            let Some(init) = &req.init_image else {
+                return Err(Error::invalid_input(
+                    "an inpainting mask needs an init image",
+                ));
+            };
+            if (mask.image.width, mask.image.height) != (init.image.width, init.image.height) {
+                return Err(Error::invalid_input(format!(
+                    "the mask ({}x{}) must have the init image's size ({}x{})",
+                    mask.image.width, mask.image.height, init.image.width, init.image.height
+                )));
+            }
+            if init.strength <= 0.0 {
+                return Err(Error::invalid_input(
+                    "inpainting needs a strength above 0 (0 changes nothing)",
+                ));
+            }
+            if mask.blur > 256 {
+                return Err(Error::invalid_input("the mask blur must be at most 256"));
+            }
+            if req.multires.is_some() {
+                return Err(Error::unsupported(
+                    "inpainting with multi-resolution sampling",
+                ));
+            }
+        }
         if !req.ref_images.is_empty() && !self.opts.experimental_ref_latents {
             // Plan §16.2: reference workflows also need the Qwen3-VL vision path, the edit
             // template and a LoRA; reference latents alone would silently not follow the
@@ -1579,15 +1632,23 @@ impl GenerateRequest {
     /// (`init`, `ref_1`…, `joint_1`…), for the workflow builder.
     pub fn as_description(&self, count: u32, recipe: &str) -> (JobDescription, Inputs) {
         use semantic_image_core::workflow::build::{
-            INIT_INPUT, InitDesc, JointRefDesc, MultiResDesc, RefDesc, UpscaleDesc, joint_input,
-            ref_input,
+            INIT_INPUT, InitDesc, JointRefDesc, MASK_INPUT, MaskDesc, MultiResDesc, RefDesc,
+            UpscaleDesc, joint_input, ref_input,
         };
         let mut inputs = Inputs::new();
         let init = self.init_image.as_ref().map(|i| {
             inputs.insert(INIT_INPUT.into(), InputImage::Rgb(i.image.clone()));
+            let mask = self.mask.as_ref().map(|m| {
+                inputs.insert(MASK_INPUT.into(), InputImage::Rgb(m.image.clone()));
+                MaskDesc {
+                    input: MASK_INPUT.into(),
+                    blur: m.blur,
+                }
+            });
             InitDesc {
                 input: INIT_INPUT.into(),
                 strength: i.strength,
+                mask,
             }
         });
         let references = (!self.references.is_empty()).then(|| {

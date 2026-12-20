@@ -3,7 +3,8 @@
 //!
 //! `POST /v1/ui/generate` takes the JSON of `/v1/images/generations` (plus the extensions,
 //! `sampler`, `scheduler`, and for img2img `init_image` as a base64 or data-URL image with
-//! `strength`) and answers with a `text/event-stream` of JSON events:
+//! `strength`; for inpainting also `mask_image`, as `mask` of `/v1/images/edits`, with
+//! `mask_blur`) and answers with a `text/event-stream` of JSON events:
 //!
 //! - `{"type":"queued","ahead":n}` while waiting (repeated each second),
 //! - `{"type":"started"}`,
@@ -34,7 +35,7 @@ use axum::extract::rejection::BytesRejection;
 use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use base64::Engine;
-use semantic_image_local::{CancelToken, InitImage, Progress, Stage};
+use semantic_image_local::{CancelToken, Progress, Stage};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::sync::{mpsc, oneshot};
@@ -127,6 +128,8 @@ struct UiParams {
     params: Params,
     /// img2img: the init image, base64 (optionally a `data:` URL).
     init_image: Option<String>,
+    /// Inpainting: the mask of the init image, base64 (optionally a `data:` URL).
+    mask_image: Option<String>,
     /// Reference images of one character for a reference mode, in order: base64 (optionally
     /// `data:` URLs), or `{"image": base64, "crop": {"x", "y", "width", "height"}}`.
     #[serde(default)]
@@ -269,12 +272,29 @@ pub(super) async fn generate(
             .collect();
         req.references = super::decode_references(&state.cfg, uploads, "reference_images").await?;
     }
+    if ui.mask_image.is_some() && init.is_none() {
+        return Err(ApiError::invalid(
+            "mask_image",
+            "a mask needs an init image (init_image)",
+        ));
+    }
     if let Some(image) = init {
-        let strength = ui.params.strength.unwrap_or(DEFAULT_STRENGTH);
-        if !(0.0..=1.0).contains(&strength) {
-            return Err(ApiError::invalid("strength", "strength must be in 0..=1"));
-        }
-        req.init_image = Some(InitImage { image, strength });
+        let mask = match ui.mask_image.take() {
+            Some(data) => {
+                let b64 = data
+                    .split_once(";base64,")
+                    .map_or(data.as_str(), |(_, b64)| b64);
+                let bytes = base64::engine::general_purpose::STANDARD
+                    .decode(b64.trim())
+                    .map_err(|e| ApiError::invalid("mask_image", format!("invalid base64: {e}")))?;
+                Some(
+                    super::decode_mask(&state.cfg, bytes.into(), &image, &ui.params, "mask_image")
+                        .await?,
+                )
+            }
+            None => None,
+        };
+        super::set_init(&mut req, image, mask, &ui.params)?;
     }
     let model_set = state.cfg.registry.job_target(preset)?;
     let loras = super::request_loras(&state.cfg, &ui.params)?;
@@ -304,7 +324,7 @@ pub(super) async fn generate(
         megapixels: mp(req.width, req.height),
         low_steps: req.multires.map_or(0, |m| m.steps),
         low_megapixels: req.multires.map_or(0.0, |m| mp(m.width, m.height)),
-        init_image: req.denoise().is_some(),
+        init_image: req.denoise().is_some() || req.inpainting(),
         references: req.references.len() as u32,
         upscale: req.upscale.as_ref().map_or(0, |u| u.factor),
         // The phases from the request's workflow plan (WORKFLOW_GRAPH_PLAN.md §9).

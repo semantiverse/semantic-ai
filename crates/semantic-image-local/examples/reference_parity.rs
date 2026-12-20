@@ -330,6 +330,7 @@ fn main() -> R<()> {
             cond: &cond,
             uncond: None,
             init_latent: None,
+            mask: None,
             ref_latents: &[],
             references: Some(&refs),
         };

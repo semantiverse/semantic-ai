@@ -216,6 +216,20 @@ fn pre_run(
             };
             Some((*out, value))
         }
+        Op::Mask { input, fit, out } => {
+            let Some(v) = slots.get(input) else {
+                return Ok(None);
+            };
+            let rgb = match v {
+                Value::Input(i) => i.rgb().cloned(),
+                Value::Image(i) => Some(i.clone()),
+                _ => None,
+            }
+            .ok_or_else(|| {
+                Error::invalid_input(format!("a mask needs an RGB image, got {}", v.kind()))
+            })?;
+            Some((*out, Value::Mask(pixel::fit_mask(&rgb, fit)?)))
+        }
         Op::PrepareReferences {
             recipe,
             inputs,
@@ -255,7 +269,10 @@ pub fn plan(p: PlanInputs<'_>) -> Result<ExecPlan> {
     for (i, o) in g.ops.iter().enumerate() {
         if matches!(
             o.op,
-            Op::LoadInput { .. } | Op::Pixel { .. } | Op::PrepareReferences { .. }
+            Op::LoadInput { .. }
+                | Op::Pixel { .. }
+                | Op::Mask { .. }
+                | Op::PrepareReferences { .. }
         ) && let Some((slot, value)) = pre_run(&o.op, &pinned, &p)?
         {
             pinned.insert(slot, value);

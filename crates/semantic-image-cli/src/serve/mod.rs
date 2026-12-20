@@ -15,7 +15,11 @@
 //!   or `image_mode=reference` (on a model that has a reference mode) the images are
 //!   reference images of a character, in order (up to the mode's maximum). Otherwise one image
 //!   is the init image (img2img) with `strength` (extension, default [`DEFAULT_STRENGTH`]).
-//!   `mask` is refused.
+//!   With `mask` (inpainting) only the masked area is regenerated and the rest of the image is
+//!   kept pixel for pixel: transparent pixels of the mask (alpha 0, as OpenAI's), or white ones
+//!   of an opaque mask, are repainted; the strength then defaults to
+//!   [`DEFAULT_INPAINT_STRENGTH`], and `mask_blur` (extension, pixels, default
+//!   [`semantic_image_local::DEFAULT_MASK_BLUR`]) softens the seam.
 //! - `GET /v1/models`, `GET /v1/models/{id}`: the served presets.
 //! - `GET /v1/images/{file}`: images of `response_format=url`, held in memory only (random
 //!   128-bit ids, no key needed; expire after a TTL, LRU-evicted beyond a size cap, then 404).
@@ -64,6 +68,10 @@ pub const PROMPT_CHARS_PER_TOKEN: usize = 8;
 
 /// The img2img strength of `/v1/images/edits` when the request gives none.
 pub const DEFAULT_STRENGTH: f32 = 0.6;
+
+/// The strength of an inpainting request (with a mask) when it gives none: the masked area
+/// from pure noise.
+pub const DEFAULT_INPAINT_STRENGTH: f32 = 1.0;
 
 /// The longest side of an upscaled image.
 pub const MAX_UPSCALED_SIDE: u32 = 4096;
@@ -369,6 +377,8 @@ struct Params {
     // Edits only: `init` (img2img, the default for a single image) or `reference`.
     image_mode: Option<String>,
     strength: Option<f32>,
+    /// Inpainting: the blur of the mask's edge in pixels.
+    mask_blur: Option<u32>,
     /// `none`, `2x` or `4x` (a number is accepted too).
     #[serde(default, deserialize_with = "string_or_number")]
     upscale: Option<String>,
@@ -422,6 +432,7 @@ impl Params {
             "image_mode" => self.image_mode = Some(value),
             "lora" => self.lora = Some(value),
             "strength" => self.strength = Some(num("strength", &value)?),
+            "mask_blur" => self.mask_blur = Some(num("mask_blur", &value)?),
             "upscale" => self.upscale = Some(value),
             "upscale_model" => self.upscale_model = Some(value),
             // OpenAI fields without an equivalent here (user, style, background, moderation,
@@ -1146,6 +1157,7 @@ async fn edits(
     let mut params = Params::default();
     let mut uploads: Vec<Bytes> = vec![];
     let mut crops: Vec<Option<semantic_image_local::reference::CropRect>> = vec![];
+    let mut mask: Option<Bytes> = None;
     while let Some(field) = multipart
         .next_field()
         .await
@@ -1186,11 +1198,16 @@ async fn edits(
                 };
                 crops.push(crop);
             }
-            "mask" | "mask[]" => {
-                return Err(ApiError::invalid(
-                    "mask",
-                    "masks (inpainting) are not supported",
-                ));
+            "mask" => {
+                if mask.is_some() {
+                    return Err(ApiError::invalid("mask", "one mask per request"));
+                }
+                mask = Some(
+                    field
+                        .bytes()
+                        .await
+                        .map_err(|e| body_error(e.status(), e.body_text()))?,
+                );
             }
             _ => {
                 let value = field
@@ -1205,6 +1222,12 @@ async fn edits(
         return Err(ApiError::invalid("image", "image is required"));
     }
     let (target, references) = edit_target(&state.cfg, &params, uploads.len())?;
+    if references && mask.is_some() {
+        return Err(ApiError::invalid(
+            "mask",
+            "a mask applies to an init image (inpainting), not to reference images",
+        ));
+    }
     if references {
         if params.strength.is_some() {
             return Err(ApiError::invalid(
@@ -1241,14 +1264,77 @@ async fn edits(
     .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))??;
 
     let (preset, mut req, n, url) = build(&state.cfg, &params, Some(&image))?;
-    let strength = params.strength.unwrap_or(DEFAULT_STRENGTH);
-    if !(0.0..=1.0).contains(&strength) {
-        return Err(ApiError::invalid("strength", "strength must be in 0..=1"));
-    }
-    req.init_image = Some(InitImage { image, strength });
+    let mask = match mask {
+        Some(bytes) => Some(decode_mask(&state.cfg, bytes, &image, &params, "mask").await?),
+        None => None,
+    };
+    set_init(&mut req, image, mask, &params)?;
     let loras = request_loras(&state.cfg, &params)?;
     let images = run_job(&state, permit, preset, req, n, loras).await?;
     respond(&state, &headers, images, url, preset).await
+}
+
+/// Decodes an inpainting mask for `image` (see [`crate::input::decode_mask`]).
+async fn decode_mask(
+    cfg: &ServeConfig,
+    bytes: Bytes,
+    image: &RgbImage,
+    params: &Params,
+    field: &'static str,
+) -> Result<semantic_image_local::InpaintMask, ApiError> {
+    let (w, h) = (image.width, image.height);
+    let max_pixels = cfg.max_input_pixels;
+    let mask = tokio::task::spawn_blocking(move || {
+        crate::input::decode_mask(&bytes, max_pixels, w, h)
+            .map_err(|e| ApiError::invalid(field, format!("{e:#}")))
+    })
+    .await
+    .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))??;
+    if mask.data.iter().all(|&v| v < 128) {
+        return Err(ApiError::invalid(
+            field,
+            "the mask selects nothing to repaint (transparent or white pixels are repainted)",
+        ));
+    }
+    let blur = params
+        .mask_blur
+        .unwrap_or(semantic_image_local::DEFAULT_MASK_BLUR);
+    if blur > 256 {
+        return Err(ApiError::invalid(
+            "mask_blur",
+            "mask_blur must be at most 256",
+        ));
+    }
+    Ok(semantic_image_local::InpaintMask { image: mask, blur })
+}
+
+/// Sets the init image (img2img) and the optional inpainting mask of a request.
+fn set_init(
+    req: &mut GenerateRequest,
+    image: RgbImage,
+    mask: Option<semantic_image_local::InpaintMask>,
+    params: &Params,
+) -> Result<(), ApiError> {
+    let strength = params.strength.unwrap_or(match mask {
+        Some(_) => DEFAULT_INPAINT_STRENGTH,
+        None => DEFAULT_STRENGTH,
+    });
+    if !(0.0..=1.0).contains(&strength) {
+        return Err(ApiError::invalid("strength", "strength must be in 0..=1"));
+    }
+    if mask.is_some() && strength <= 0.0 {
+        return Err(ApiError::invalid(
+            "strength",
+            "inpainting needs a strength above 0",
+        ));
+    }
+    if mask.is_some() && req.multires.is_some() {
+        // The preset's multi-resolution sampling does not combine with a mask: one pass.
+        req.multires = None;
+    }
+    req.init_image = Some(InitImage { image, strength });
+    req.mask = mask;
+    Ok(())
 }
 
 /// Liveness and job counters (no key needed).

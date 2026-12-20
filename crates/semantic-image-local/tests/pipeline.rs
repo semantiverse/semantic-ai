@@ -7,9 +7,9 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use semantic_image_local::reference::VisionPixels;
 use semantic_image_local::{
     BoxDecoder, BoxDenoiser, BoxEncoder, BoxTextEncoder, CancelToken, Cond, Decoder, Denoiser,
-    Device, Encoder, Error, GenerateRequest, InitImage, KeepLoaded, LatentFormat, LatentUpscale,
-    ModelLoader, MultiRes, MultiResMode, PipelineOptions, Progress, RefMethod, Result, RgbImage,
-    SamplerKind, Scheduler, Stage, Tensor, TextEncoder, Txt2Img,
+    Device, Encoder, Error, GenerateRequest, InitImage, InpaintMask, KeepLoaded, LatentFormat,
+    LatentUpscale, ModelLoader, MultiRes, MultiResMode, PipelineOptions, Progress, RefMethod,
+    Result, RgbImage, SamplerKind, Scheduler, Stage, Tensor, TextEncoder, Txt2Img,
 };
 use semantic_image_local::{
     BoxVisionEncoder, RefCache, RefKv, ReferenceRecipe, VisionEncoder, VisionFeatures,
@@ -667,6 +667,88 @@ fn batches_share_the_conditioning() {
         .generate(&req, &mut |_| {}, &CancelToken::new())
         .unwrap();
     assert_eq!(single, images[2].1);
+}
+
+#[test]
+fn inpainting_keeps_the_unmasked_pixels() {
+    let (mut pipe, log) = pipeline(KeepLoaded::None);
+    // A gradient init image, and a mask that is white on the right half.
+    let (w, h) = (64u32, 48u32);
+    let mut data = vec![];
+    let mut mask = vec![];
+    for y in 0..h {
+        for x in 0..w {
+            data.extend([(x * 4) as u8, (y * 5) as u8, 90]);
+            let m = if x >= w / 2 { 255 } else { 0 };
+            mask.extend([m, m, m]);
+        }
+    }
+    let init = RgbImage::new(w, h, data).unwrap();
+    let mut req = request();
+    req.sampler = SamplerKind::Euler;
+    req.init_image = Some(InitImage {
+        image: init.clone(),
+        strength: 1.0,
+    });
+    req.mask = Some(InpaintMask {
+        image: RgbImage::new(w, h, mask).unwrap(),
+        blur: 0,
+    });
+    let out = pipe
+        .generate(&req, &mut |_| {}, &CancelToken::new())
+        .unwrap();
+    assert_eq!((out.width, out.height), (w, h));
+    // Strength 1 with a mask still encodes the init image (the kept area).
+    assert!(
+        log.borrow()
+            .events
+            .iter()
+            .any(|e| e == "encode image 64x48")
+    );
+    let px = |img: &RgbImage, x: u32, y: u32| {
+        let i = ((y * w + x) * 3) as usize;
+        [img.data[i], img.data[i + 1], img.data[i + 2]]
+    };
+    let mut changed = 0;
+    for y in 0..h {
+        for x in 0..w {
+            if x < w / 2 {
+                assert_eq!(px(&out, x, y), px(&init, x, y), "kept pixel {x},{y}");
+            } else if px(&out, x, y) != px(&init, x, y) {
+                changed += 1;
+            }
+        }
+    }
+    assert!(
+        changed > (w * h / 4) as usize,
+        "the masked half is regenerated: {changed}"
+    );
+
+    // Validation: the mask must match the init image, and needs one.
+    let mut bad = req.clone();
+    bad.mask.as_mut().unwrap().image = RgbImage::new(32, 24, vec![0; 32 * 24 * 3]).unwrap();
+    assert!(
+        pipe.generate(&bad, &mut |_| {}, &CancelToken::new())
+            .is_err()
+    );
+    let mut bad = req.clone();
+    bad.init_image = None;
+    assert!(
+        pipe.generate(&bad, &mut |_| {}, &CancelToken::new())
+            .is_err()
+    );
+    let mut bad = req.clone();
+    bad.multires = Some(MultiRes {
+        width: 32,
+        height: 32,
+        steps: 2,
+        mode: MultiResMode::Renoise,
+        upscale: LatentUpscale::Bilinear,
+    });
+    assert!(
+        pipe.generate(&bad, &mut |_| {}, &CancelToken::new())
+            .is_err()
+    );
 }
 
 #[test]

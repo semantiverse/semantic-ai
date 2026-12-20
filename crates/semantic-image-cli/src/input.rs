@@ -50,6 +50,61 @@ pub fn decode_image(bytes: &[u8], max_pixels: u64, keep_pixels: u64) -> Result<R
     Ok(RgbImage::new(w, h, image.into_raw())?)
 }
 
+/// Decodes an inpainting mask for an init image of `width x height` (as decoded) to a gray
+/// image of that size, white = repaint. With transparency (any alpha below 255) the mask is
+/// `1 - alpha`, as OpenAI's edits API and ComfyUI's mask editor make it (transparent =
+/// repaint); an opaque image is read by its brightness (white = repaint). The mask must have
+/// the image's aspect ratio (it is usually the image's size); it is resized to the image.
+pub fn decode_mask(bytes: &[u8], max_pixels: u64, width: u32, height: u32) -> Result<RgbImage> {
+    let mut reader = ImageReader::new(Cursor::new(bytes))
+        .with_guessed_format()
+        .context("reading the mask")?;
+    let mut limits = Limits::default();
+    limits.max_image_width = Some(MAX_SIDE);
+    limits.max_image_height = Some(MAX_SIDE);
+    limits.max_alloc = Some(max_pixels.saturating_mul(4).max(1 << 20));
+    reader.limits(limits);
+    if reader.format().is_none() {
+        bail!("unsupported mask format (expected PNG, JPEG or WebP)");
+    }
+    let mut decoder = reader.into_decoder().context("decoding the mask")?;
+    let (w, h) = decoder.dimensions();
+    if w as u64 * h as u64 > max_pixels {
+        bail!("the mask is {w}x{h}, more than {max_pixels} pixels");
+    }
+    let orientation = decoder
+        .orientation()
+        .context("reading the EXIF orientation")?;
+    let mut image = DynamicImage::from_decoder(decoder).context("decoding the mask")?;
+    image.apply_orientation(orientation);
+    let (mw, mh) = (image.width(), image.height());
+    let aspect = |a: u32, b: u32| a as f64 / b.max(1) as f64;
+    if (aspect(mw, mh) / aspect(width, height) - 1.0).abs() > 0.02 {
+        bail!("the mask is {mw}x{mh}, the image {width}x{height}: they must have one aspect ratio");
+    }
+    let rgba = image.into_rgba8();
+    let transparent = rgba.pixels().any(|p| p[3] < 255);
+    let gray = image::GrayImage::from_fn(mw, mh, |x, y| {
+        let p = rgba.get_pixel(x, y);
+        image::Luma([match transparent {
+            true => 255 - p[3],
+            false => ((p[0] as u32 * 299 + p[1] as u32 * 587 + p[2] as u32 * 114) / 1000) as u8,
+        }])
+    });
+    let gray = match (mw, mh) == (width, height) {
+        true => gray,
+        false => {
+            image::imageops::resize(&gray, width, height, image::imageops::FilterType::Triangle)
+        }
+    };
+    let data = gray
+        .into_raw()
+        .into_iter()
+        .flat_map(|v| [v, v, v])
+        .collect();
+    Ok(RgbImage::new(width, height, data)?)
+}
+
 /// [`decode_image`] of a file: up to 64 megapixels, kept at up to 4 (2048²).
 pub fn load_image(path: &Path) -> Result<RgbImage> {
     let bytes = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
@@ -142,6 +197,43 @@ pub mod tests {
             .write_image(&data, w, h, image::ExtendedColorType::Rgb8)
             .unwrap();
         out
+    }
+
+    #[test]
+    fn masks_from_alpha_or_brightness() {
+        let rgba = |w: u32, h: u32, alpha: &dyn Fn(u32) -> u8| {
+            let mut data = vec![];
+            for _ in 0..h {
+                for x in 0..w {
+                    data.extend([0, 0, 0, alpha(x)]);
+                }
+            }
+            let mut out = vec![];
+            PngEncoder::new(&mut out)
+                .write_image(&data, w, h, image::ExtendedColorType::Rgba8)
+                .unwrap();
+            out
+        };
+        // Transparent (right half) = repaint, as OpenAI masks.
+        let m = decode_mask(
+            &rgba(4, 2, &|x| if x >= 2 { 0 } else { 255 }),
+            1 << 20,
+            4,
+            2,
+        )
+        .unwrap();
+        assert_eq!(
+            &m.data[..12],
+            &[0, 0, 0, 0, 0, 0, 255, 255, 255, 255, 255, 255]
+        );
+        // An opaque black-and-white mask (as a canvas exports it, RGBA): white = repaint.
+        let bw = png(4, 2, |x, _| if x == 0 { [255; 3] } else { [0; 3] }, None);
+        let m = decode_mask(&bw, 1 << 20, 4, 2).unwrap();
+        assert_eq!(&m.data[..6], &[255, 255, 255, 0, 0, 0]);
+        // Resized to the (downscaled) image; another aspect ratio is refused.
+        let m = decode_mask(&rgba(8, 4, &|_| 0), 1 << 20, 4, 2).unwrap();
+        assert!(m.data.iter().all(|&v| v == 255) && m.width == 4);
+        assert!(decode_mask(&bw, 1 << 20, 4, 4).is_err());
     }
 
     #[test]

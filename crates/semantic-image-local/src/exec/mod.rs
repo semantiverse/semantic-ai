@@ -76,6 +76,8 @@ pub enum Value {
     /// A cached reference K/V (pinned by the planner).
     Kv(RefKv),
     Images(Vec<RgbImage>),
+    /// An inpainting mask, `[1, 1, H, W]` f32 in `[0, 1]` on the CPU (1 = repaint).
+    Mask(Tensor),
 }
 
 impl Value {
@@ -92,6 +94,7 @@ impl Value {
             Self::RefLatents(_) => "reference latents",
             Self::Kv(_) => "reference K/V",
             Self::Images(_) => "images",
+            Self::Mask(_) => "mask",
         }
     }
 }

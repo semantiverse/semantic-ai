@@ -47,11 +47,35 @@ pub fn sample(
         cond,
         uncond,
         init_latent,
+        mask,
         ref_latents,
         references,
     } = inputs;
 
     let device = opts.device.clone();
+    let inpaint = match (mask, init_latent) {
+        (None, _) => None,
+        (Some(_), None) => {
+            return (
+                Err(crate::Error::invalid_input(
+                    "an inpainting mask needs an init image",
+                )),
+                SampleReport::default(),
+            );
+        }
+        (Some(_), Some(_)) if plan.stages.len() > 1 => {
+            return (
+                Err(crate::Error::unsupported(
+                    "inpainting with multi-resolution sampling",
+                )),
+                SampleReport::default(),
+            );
+        }
+        (Some(m), Some(l)) => match Inpaint::new(m, l, &device) {
+            Ok(i) => Some(i),
+            Err(e) => return (Err(e), SampleReport::default()),
+        },
+    };
     let mut captures = Vec::new();
     let preview_cell = std::cell::RefCell::new(preview.take());
     let result = (|| {
@@ -131,11 +155,16 @@ pub fn sample(
                 });
             }
             let mut x: Option<Tensor> = None;
+            // Inpainting: the first noise, to put the kept area on the flow path.
+            let mut eps0: Option<Tensor> = None;
             for (si, stage) in plan.stages.iter().enumerate() {
                 let shape = [1, format.channels, stage.latent_height, stage.latent_width];
                 let start = match x.take() {
                     None => {
                         let eps = noise.sample(&shape, &device)?;
+                        if inpaint.is_some() {
+                            eps0 = Some(eps.clone());
+                        }
                         match init_latent {
                             // ComfyUI `CONST.noise_scaling`:
                             // x = sigma_0 noise + (1 - sigma_0) latent.
@@ -175,7 +204,13 @@ pub fn sample(
                 tracing::debug!(stage = si, ?shape, sigmas = ?stage.sigmas, "sampling stage");
                 let offset = stage.offset;
                 let mut stage_model = |x: &Tensor, i: usize| -> Result<Tensor> {
-                    let denoised = model(x, offset + i)?;
+                    let denoised = match (&inpaint, &eps0) {
+                        (Some(ip), Some(eps)) => {
+                            let sigma = model_sigmas[offset + i];
+                            ip.denoised(&model(&ip.input(x, eps, sigma)?, offset + i)?)?
+                        }
+                        _ => model(x, offset + i)?,
+                    };
                     if let Some(sink) = preview_cell.borrow_mut().as_mut()
                         && let Some(rgb) = latent_preview(&denoised)?
                     {
@@ -226,7 +261,11 @@ pub fn sample(
             // that it is reported as its own phase (and not hidden in the next one).
             progress(Progress::Finishing);
             let _ = device.synchronize();
-            latents.push(x.expect("a plan has at least one stage"));
+            let x = x.expect("a plan has at least one stage");
+            latents.push(match &inpaint {
+                Some(ip) => ip.denoised(&x)?,
+                None => x,
+            });
         }
         Ok(latents)
     })();
@@ -249,4 +288,51 @@ pub fn sample(
         );
     }
     (result, report)
+}
+
+/// Inpainting in the sampler (ComfyUI `KSamplerX0Inpaint`): with the latent mask `m` and the
+/// init latent `x0`, the model sees `x m + ((1 - sigma) x0 + sigma eps) (1 - m)` (the kept area
+/// on the flow path of the first noise `eps`) and its prediction becomes
+/// `d m + x0 (1 - m)`, so that the kept area converges to the init latent.
+struct Inpaint {
+    /// `[1, 1, h, w]` on the device, in the latent's dtype.
+    mask: Tensor,
+    keep: Tensor,
+    init: Tensor,
+}
+
+impl Inpaint {
+    /// The pixel mask `[1, 1, H, W]` area-averaged to the latent's size.
+    fn new(mask: &Tensor, init: &Tensor, device: &candle_core::Device) -> Result<Self> {
+        let (_, _, h, w) = init.dims4()?;
+        let (_, _, mh, mw) = mask.dims4()?;
+        if mh % h != 0 || mw % w != 0 || mh / h != mw / w {
+            return Err(crate::Error::invalid_input(format!(
+                "the inpainting mask is {mw}x{mh}, the latent {w}x{h}"
+            )));
+        }
+        let f = mh / h;
+        let m = match f {
+            1 => mask.clone(),
+            f => mask.avg_pool2d(f)?,
+        };
+        let m = m
+            .clamp(0f32, 1f32)?
+            .to_dtype(init.dtype())?
+            .to_device(device)?;
+        Ok(Self {
+            keep: (1.0 - &m)?,
+            mask: m,
+            init: init.to_device(device)?,
+        })
+    }
+
+    fn input(&self, x: &Tensor, eps: &Tensor, sigma: f64) -> Result<Tensor> {
+        let kept = ((&self.init * (1.0 - sigma))? + (eps * sigma)?)?;
+        Ok((x.broadcast_mul(&self.mask)? + kept.broadcast_mul(&self.keep)?)?)
+    }
+
+    fn denoised(&self, d: &Tensor) -> Result<Tensor> {
+        Ok((d.broadcast_mul(&self.mask)? + self.init.broadcast_mul(&self.keep)?)?)
+    }
 }

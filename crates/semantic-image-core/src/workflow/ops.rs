@@ -238,6 +238,18 @@ pub enum PixelOp {
     },
 }
 
+/// An inpainting mask from an input image (`LoadImageMask` → `SIFitMask`): one color
+/// channel (1 = repaint), fit-covered like the init image, then blurred.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MaskFit {
+    /// 0, 1, 2: red, green, blue.
+    pub channel: u8,
+    pub width: u32,
+    pub height: u32,
+    /// The blur radius in pixels (0: none).
+    pub blur: u32,
+}
+
 /// Multi-resolution sampling: the first `steps` steps at `width x height`.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct MultiResSpec {
@@ -309,6 +321,12 @@ pub enum Op {
         op: PixelOp,
         out: SlotId,
     },
+    /// An inpainting mask from an input image.
+    Mask {
+        input: SlotId,
+        fit: MaskFit,
+        out: SlotId,
+    },
     /// The positive prompt (grounded on reference views if `views`), and the negative one
     /// with guidance, in one text encoder load.
     EncodeText {
@@ -339,6 +357,8 @@ pub enum Op {
         spec: SampleSpec,
         cond: SlotId,
         init: Option<SlotId>,
+        /// Inpainting: only the masked area of `init` is sampled (`SetLatentNoiseMask`).
+        mask: Option<SlotId>,
         joint_refs: Vec<SlotId>,
         references: Option<RefSampleInputs>,
         count: u32,
@@ -350,6 +370,14 @@ pub enum Op {
         latents: SlotId,
         out: SlotId,
         stream: bool,
+    },
+    /// Inpainting (`ImageCompositeMasked`): each decoded image pasted into `destination`
+    /// (the fit init image) through `mask`, so that the unmasked area is the init image's.
+    Composite {
+        images: SlotId,
+        destination: SlotId,
+        mask: SlotId,
+        out: SlotId,
     },
     /// GAN upscale of each image by `factor` (`None`: the model's scale).
     Upscale {
@@ -372,7 +400,7 @@ impl Op {
     pub fn reads(&self) -> Vec<SlotId> {
         match self {
             Self::LoadInput { .. } => vec![],
-            Self::Pixel { input, .. } => vec![*input],
+            Self::Pixel { input, .. } | Self::Mask { input, .. } => vec![*input],
             Self::EncodeText { views, .. } => views.iter().copied().collect(),
             Self::EncodeImages { inputs, .. } => inputs.clone(),
             Self::PrepareReferences { inputs, .. } => inputs.clone(),
@@ -382,12 +410,14 @@ impl Op {
             Self::Sample {
                 cond,
                 init,
+                mask,
                 joint_refs,
                 references,
                 ..
             } => {
                 let mut v = vec![*cond];
                 v.extend(init);
+                v.extend(mask);
                 v.extend(joint_refs);
                 if let Some(r) = references {
                     v.push(r.views);
@@ -396,6 +426,12 @@ impl Op {
                 v
             }
             Self::Decode { latents, .. } => vec![*latents],
+            Self::Composite {
+                images,
+                destination,
+                mask,
+                ..
+            } => vec![*images, *destination, *mask],
             Self::Upscale { images, .. } => vec![*images],
             Self::Emit { images, .. } => vec![*images],
         }
@@ -406,6 +442,8 @@ impl Op {
         match self {
             Self::LoadInput { out, .. }
             | Self::Pixel { out, .. }
+            | Self::Mask { out, .. }
+            | Self::Composite { out, .. }
             | Self::EncodeText { out, .. }
             | Self::PrepareReferences { out, .. }
             | Self::ReferenceLatents { out, .. }
@@ -422,6 +460,8 @@ impl Op {
         match self {
             Self::LoadInput { .. } => "LoadInput",
             Self::Pixel { .. } => "Pixel",
+            Self::Mask { .. } => "Mask",
+            Self::Composite { .. } => "Composite",
             Self::EncodeText { .. } => "EncodeText",
             Self::EncodeImages { .. } => "EncodeImages",
             Self::PrepareReferences { .. } => "PrepareReferences",
@@ -462,7 +502,8 @@ impl Op {
             Self::Decode { .. } => 6,
             Self::Upscale { .. } => 7,
             Self::Emit { .. } => 8,
-            Self::LoadInput { .. } | Self::Pixel { .. } => u8::MAX,
+            Self::Composite { .. } => 7,
+            Self::LoadInput { .. } | Self::Pixel { .. } | Self::Mask { .. } => u8::MAX,
         }
     }
 
@@ -528,7 +569,15 @@ impl OpGraph {
         let mut parts = vec![];
         match self.sample_spec() {
             Some(s) => {
+                let inpaint = self
+                    .ops
+                    .iter()
+                    .any(|o| matches!(o.op, Op::Sample { mask: Some(_), .. }));
                 let mode = match (s.denoise, s.multires) {
+                    _ if inpaint => match s.denoise {
+                        Some(d) => format!("inpainting (denoise {d})"),
+                        None => "inpainting".to_string(),
+                    },
                     (Some(d), _) => format!("img2img (denoise {d})"),
                     (None, Some(m)) => format!(
                         "txt2img, first {} steps at {}x{} ({:?})",

@@ -28,6 +28,16 @@ pub struct MultiResDesc {
 pub struct InitDesc {
     pub input: String,
     pub strength: f32,
+    /// Inpainting: only the masked area is regenerated (at any strength above 0, 1 included).
+    pub mask: Option<MaskDesc>,
+}
+
+/// An inpainting mask: the input's name (a gray image, white = repaint, read from its red
+/// channel) and the blur of its edge in pixels.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MaskDesc {
+    pub input: String,
+    pub blur: u32,
 }
 
 /// Reference views (in order) for a recipe.
@@ -116,6 +126,10 @@ pub mod ids {
     pub const INIT_FIT: &str = "41";
     pub const INIT_ENCODE: &str = "42";
     pub const REPEAT_LATENT: &str = "43";
+    pub const MASK_LOAD: &str = "44";
+    pub const MASK_FIT: &str = "45";
+    pub const NOISE_MASK: &str = "46";
+    pub const COMPOSITE: &str = "47";
     pub const REF_METHOD: &str = "49";
     /// `ref_i` loads at 31.., joint images at 50.. (load), 60.. (fit), 70.. (encode), 80..
     /// (ReferenceLatent); LoRAs at 100...
@@ -137,6 +151,9 @@ pub fn joint_input(i: usize) -> String {
 /// The init image's input name.
 pub const INIT_INPUT: &str = "init";
 
+/// The inpainting mask's input name.
+pub const MASK_INPUT: &str = "mask";
+
 /// The graph of a job on a model set.
 pub fn request_graph(
     job: &JobDescription,
@@ -150,10 +167,12 @@ pub fn request_graph(
     };
     let strength = job.init.as_ref().map(|i| i.strength);
     let round_trip = strength == Some(0.0);
+    // With a mask the init image is kept at strength 1 too (its unmasked area).
     let init = job
         .init
         .as_ref()
-        .filter(|i| i.strength as f64 <= 0.9999 && i.strength > 0.0);
+        .filter(|i| (i.strength as f64 <= 0.9999 || i.mask.is_some()) && i.strength > 0.0);
+    let mask = init.and_then(|i| i.mask.as_ref());
     let file = |f: &FileRef| lit(f.as_input());
 
     g.add(Node::new(VAE, "VAELoader").with("vae_name", file(&set.vae)));
@@ -356,16 +375,37 @@ pub fn request_graph(
                         .with("pixels", link(INIT_FIT, 0))
                         .with("vae", link(VAE, 0)),
                 );
+                let mut encoded = INIT_ENCODE;
+                if let Some(m) = mask {
+                    g.add(
+                        Node::new(MASK_LOAD, "LoadImageMask")
+                            .with("image", lit(m.input.clone()))
+                            .with("channel", lit("red")),
+                    );
+                    g.add(
+                        Node::new(MASK_FIT, "SIFitMask")
+                            .with("mask", link(MASK_LOAD, 0))
+                            .with("width", lit(first_size.0))
+                            .with("height", lit(first_size.1))
+                            .with("blur", lit(m.blur)),
+                    );
+                    g.add(
+                        Node::new(NOISE_MASK, "SetLatentNoiseMask")
+                            .with("samples", link(INIT_ENCODE, 0))
+                            .with("mask", link(MASK_FIT, 0)),
+                    );
+                    encoded = NOISE_MASK;
+                }
                 match job.count > 1 {
                     true => {
                         g.add(
                             Node::new(REPEAT_LATENT, "RepeatLatentBatch")
-                                .with("samples", link(INIT_ENCODE, 0))
+                                .with("samples", link(encoded, 0))
                                 .with("amount", lit(job.count)),
                         );
                         REPEAT_LATENT
                     }
-                    false => INIT_ENCODE,
+                    false => encoded,
                 }
             }
             None => {
@@ -462,12 +502,25 @@ pub fn request_graph(
             .with("vae", link(VAE, 0)),
     );
     let mut image = DECODE;
+    if !round_trip && mask.is_some() {
+        // Inpainting: the unmasked area is the init image's pixels, not their VAE round trip.
+        g.add(
+            Node::new(COMPOSITE, "ImageCompositeMasked")
+                .with("destination", link(INIT_FIT, 0))
+                .with("source", link(DECODE, 0))
+                .with("x", lit(0))
+                .with("y", lit(0))
+                .with("resize_source", lit(false))
+                .with("mask", link(MASK_FIT, 0)),
+        );
+        image = COMPOSITE;
+    }
     if let (Some(u), Some(model)) = (&job.upscale, &set.upscaler) {
         g.add(Node::new(UPSCALE_LOADER, "UpscaleModelLoader").with("model_name", file(model)));
         g.add(
             Node::new(UPSCALE, "ImageUpscaleWithModel")
                 .with("upscale_model", link(UPSCALE_LOADER, 0))
-                .with("image", link(DECODE, 0)),
+                .with("image", link(image, 0)),
         );
         // The exact factor, as a resize folded into the upscale.
         g.add(

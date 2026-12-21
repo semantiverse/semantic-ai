@@ -8,7 +8,7 @@ use candle_core::{DType, Device, IndexOp, Tensor};
 use crate::nn::transformer::TransformerState;
 use crate::{Error, Result};
 
-pub use semantic_voice_core::voices::PREDEFINED_VOICES;
+pub use semantic_voice_core::voices::{PREDEFINED_VOICES, PredefinedVoice, VoiceGender};
 pub(crate) use semantic_voice_core::voices::{
     VOICES_REPO, VOICES_REVISION, default_voice_for, end_on_pause,
 };

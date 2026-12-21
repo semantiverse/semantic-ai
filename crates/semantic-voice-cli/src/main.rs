@@ -84,10 +84,9 @@ fn main() -> Result<()> {
                 println!("  {model}");
             }
             println!("\nPredefined voices (--voice), or pass an audio file to clone:");
-            println!(
-                "  {}",
-                semantic_voice_local::tts::PREDEFINED_VOICES.join(", ")
-            );
+            for voice in semantic_voice_local::tts::PREDEFINED_VOICES {
+                println!("  {:<16} {}", voice.id, voice.description());
+            }
             println!("\nSpeech-to-text models (--model):");
             println!("  1b    kyutai/stt-1b-en_fr, English and French, 0.5 s delay");
             println!("  2.6b  kyutai/stt-2.6b-en, English, 2.5 s delay");

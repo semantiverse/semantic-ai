@@ -41,7 +41,7 @@ use crate::{Audio, Error, Result};
 
 use semantic_voice_core::tts_config as config;
 pub use semantic_voice_core::tts_config::{TtsConfig, builtin_models};
-pub use semantic_voice_core::voices::PREDEFINED_VOICES;
+pub use semantic_voice_core::voices::{PREDEFINED_VOICES, PredefinedVoice, VoiceGender};
 pub use voice::Voice;
 
 use flow_lm::{FlowLm, Sampling};
@@ -285,7 +285,7 @@ impl Tts {
     /// A voice by predefined name (see [`PREDEFINED_VOICES`]), saved state (`.safetensors`),
     /// or audio file to clone. Files may be local paths or `hf://` references.
     pub fn voice(&self, voice: &str) -> Result<Voice> {
-        if PREDEFINED_VOICES.contains(&voice) {
+        if PredefinedVoice::find(voice).is_some() {
             return self.predefined_voice(voice);
         }
         let path = hub::resolve(voice)?;
@@ -301,7 +301,7 @@ impl Tts {
         let model = self.model_name.as_deref().ok_or_else(|| {
             Error::invalid_input("predefined voices need a built-in model, clone a voice instead")
         })?;
-        if !PREDEFINED_VOICES.contains(&name) {
+        if PredefinedVoice::find(name).is_none() {
             return Err(Error::invalid_input(format!("unknown voice {name:?}")));
         }
         let file = HubFile {

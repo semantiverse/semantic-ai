@@ -362,7 +362,13 @@ impl Registry {
             },
             "dit": p.dit.local_names[0],
             // Reference images (character consistency): how many this mode takes.
-            "reference": p.reference.map(|r| json!({
+            // Inpainting with an edit LoRA: an init image and a mask (`/v1/images/edits`).
+            "inpaint": p.inpaint_mode().then(|| json!({
+                "method": "edit",
+                "description": "Repaints the masked area of the image from the prompt (describe \
+                    what should be there, or the whole image); the rest is kept pixel for pixel.",
+            })),
+            "reference": p.reference.filter(|_| p.takes_references()).map(|r| json!({
                 "recipe": r.recipe,
                 // One character; several images are views of that same character.
                 "characters": 1,

@@ -123,6 +123,32 @@ pub fn composite(source: &RgbImage, destination: &Tensor, mask: &Tensor) -> Resu
     Ok(RgbImage::new(w as u32, h as u32, data)?)
 }
 
+/// `SIMaskFill`: `image` (`[1, 3, H, W]` pixels in `[0, 1]`) with its masked area (mask at
+/// least 0.5) painted black, as 8-bit RGB.
+pub fn fill_mask(image: &Tensor, mask: &Tensor) -> Result<RgbImage> {
+    let (_, _, h, w) = image.dims4()?;
+    let (_, _, mh, mw) = mask.dims4()?;
+    if (mw, mh) != (w, h) {
+        return Err(Error::invalid_input(format!(
+            "the mask ({mw}x{mh}) must have the image's size ({w}x{h})"
+        )));
+    }
+    let px: Vec<f32> = image.flatten_all()?.to_vec1()?;
+    let m: Vec<f32> = mask.flatten_all()?.to_vec1()?;
+    let mut data = Vec::with_capacity(w * h * 3);
+    for (i, &mi) in m.iter().enumerate() {
+        for c in 0..3 {
+            let v = if mi >= 0.5 {
+                0.0
+            } else {
+                px[c * w * h + i] * 255.0
+            };
+            data.push(v.round().clamp(0.0, 255.0) as u8);
+        }
+    }
+    Ok(RgbImage::new(w as u32, h as u32, data)?)
+}
+
 /// The size of a reference image: its own, scaled down (never up) to at most `budget` pixels,
 /// rounded to multiples of `multiple`.
 pub fn ref_size(width: u32, height: u32, budget: usize, multiple: usize) -> (usize, usize) {

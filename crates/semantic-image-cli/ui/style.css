@@ -131,10 +131,50 @@ input[type=range] { padding: 0; }
 .hint.inline { font-weight: 400; }
 
 .init { display: flex; flex-direction: column; gap: 8px; }
+.init-source { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.init-source input[type=file] { flex: 1 1 200px; min-width: 0; }
 .init-preview { display: flex; flex-direction: column; gap: 6px; }
 .mask-editor { position: relative; align-self: flex-start; max-width: 100%; line-height: 0; }
 .mask-editor img { display: block; max-width: 100%; max-height: 420px; border-radius: 6px; border: 1px solid var(--border); user-select: none; -webkit-user-drag: none; }
-.mask-editor canvas { position: absolute; inset: 1px; width: calc(100% - 2px); height: calc(100% - 2px); border-radius: 5px; opacity: .5; cursor: crosshair; touch-action: none; }
+.mask-editor canvas { position: absolute; inset: 1px; width: calc(100% - 2px); height: calc(100% - 2px); border-radius: 5px; opacity: .5; cursor: none; touch-action: none; }
+/* The brush outline at its painted size (white with a dark edge: visible on any image). */
+.brush-cursor {
+  position: absolute; left: 0; top: 0; border-radius: 50%; pointer-events: none;
+  border: 1.5px solid #fff; box-shadow: 0 0 0 1px rgba(0, 0, 0, .7), inset 0 0 0 1px rgba(0, 0, 0, .7);
+  transform: translate(-50%, -50%);
+}
+.brush-cursor.erase { border-style: dashed; }
+.brush-cursor::after {
+  content: ""; position: absolute; left: 50%; top: 50%; width: 2px; height: 2px; margin: -1px;
+  background: #fff; box-shadow: 0 0 0 1px rgba(0, 0, 0, .7); border-radius: 50%;
+}
+.mask-fullscreen {
+  position: absolute; top: 8px; right: 8px; width: 32px; height: 32px; padding: 0;
+  display: flex; align-items: center; justify-content: center; line-height: 0;
+  border: none; border-radius: 6px; background: rgba(0, 0, 0, .55); color: #fff; cursor: pointer;
+}
+.mask-fullscreen:hover { background: rgba(0, 0, 0, .75); }
+/* Full-screen mask painting: the image as large as the window allows. */
+.mask-dialog {
+  border: none; border-radius: var(--radius); padding: 0; background: var(--bg); color: var(--text);
+  width: calc(100vw - 24px); height: calc(100vh - 24px); height: calc(100dvh - 24px);
+  max-width: none; max-height: none; overflow: hidden;
+}
+.mask-dialog[open] { display: flex; flex-direction: column; }
+.mask-dialog::backdrop { background: rgba(0, 0, 0, .8); }
+.mask-dialog-stage {
+  flex: 1 1 0; min-height: 0; display: flex; align-items: center; justify-content: center;
+  padding: 12px; overflow: hidden;
+}
+.mask-dialog-stage .mask-editor { align-self: center; max-width: none; }
+.mask-dialog-stage .mask-editor img { max-width: none; max-height: none; }
+.mask-dialog-stage .mask-fullscreen { display: none; }
+.mask-dialog-bar {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 8px 16px; padding: 10px 16px;
+  border-top: 1px solid var(--border); background: var(--panel);
+}
+.mask-dialog-bar .hint { margin: 0; }
+.mask-dialog-bar #mask-dialog-done { margin-left: auto; flex: none; padding: 8px 28px; }
 .mask-tools { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 12px; }
 .mask-brush { display: flex; align-items: center; gap: 6px; font-weight: 400; font-size: 13px; }
 .mask-brush input { width: 110px; }

@@ -692,6 +692,8 @@ impl ModelArgs {
                         adapter: resolve(None, &r.adapter, models_dir, offline)?,
                         adapter_strength: r.adapter_strength,
                         vision: resolve(None, &r.vision, models_dir, offline)?,
+                        recipe: semantic_image_local::reference::recipe_by_name(r.recipe)
+                            .context("unknown reference recipe")?,
                     })
                 })()
                 .with_context(|| {

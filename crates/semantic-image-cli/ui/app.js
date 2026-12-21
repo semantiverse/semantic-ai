@@ -171,6 +171,7 @@ function updateModelInfo() {
   const box = $("model-info");
   box.textContent = "";
   syncReferenceSection();
+  syncMaskUi();
   if (!p) return;
   const badge = document.createElement("span");
   badge.className = "badge " + p.status;
@@ -180,6 +181,7 @@ function updateModelInfo() {
   if (p.model_description) lines.push(p.model_description);
   if (p.description) lines.push(p.description);
   if (p.dit) lines.push("Diffusion model: " + p.dit);
+  if (p.inpaint) lines.push("Inpainting: give an init image and paint a mask over the area to repaint.");
   if (p.reference) {
     const r = p.reference;
     lines.push(`Reference images: up to ${r.max_images} (${r.recipe}; more than ${r.experimental_above} is experimental).`);
@@ -350,11 +352,26 @@ function readForm() {
       .map((r) => (r.crop ? { image: r.dataUrl, crop: { ...r.crop } } : r.dataUrl));
   } else if (state.initImage) {
     params.init_image = state.initImage;
-    params.strength = Number($("strength").value);
     const mask = exportMask();
+    const edit = mask && inpaintEdit();
+    // The inpaint LoRA always repaints from scratch: no strength.
+    if (!edit) params.strength = Number($("strength").value);
     if (mask) {
       params.mask_image = mask;
       params.mask_blur = Number($("mask-blur").value);
+      const mode = inpaintModeOf(currentPreset());
+      if (mode) params.inpaint = edit ? "edit" : "mask";
+      if (edit && mode !== currentPreset()) {
+        // The inpainting mode with its own sampling (what the history then shows).
+        const d = mode.defaults;
+        Object.assign(params, {
+          model: mode.id,
+          steps: d.steps,
+          cfg: d.cfg,
+          sampler: d.sampler,
+          scheduler: d.scheduler,
+        });
+      }
     }
   }
   return params;
@@ -413,6 +430,10 @@ function reuse(item) {
       $("mask-blur").value = p.mask_blur;
       $("mask-blur-out").value = p.mask_blur;
     }
+    if (p.inpaint) $("inpaint-method").value = p.inpaint;
+    if (p.strength == null) $("strength").value = 1;
+    $("strength-out").value = Number($("strength").value).toFixed(2);
+    syncMaskUi();
   } else {
     setInitImage(null);
   }
@@ -632,7 +653,10 @@ function setInitImage(dataUrl, mask = null) {
   const img = $("init-img");
   img.onload = () => resetMask(img.naturalWidth, img.naturalHeight, mask);
   img.src = dataUrl || "";
-  if (!dataUrl) resetMask(1, 1, null);
+  if (!dataUrl) {
+    resetMask(1, 1, null);
+    if ($("mask-dialog").open) $("mask-dialog").close();
+  }
 }
 
 // ---------- inpainting mask ----------
@@ -670,9 +694,38 @@ function resetMask(width, height, restore) {
   image.src = restore;
 }
 
+/// The inpainting mode (the inpaint edit LoRA) of preset `p`'s model: `p` itself, another
+/// mode of the model, or `null`.
+function inpaintModeOf(p) {
+  if (!p) return null;
+  if (p.inpaint) return p;
+  return state.models.find((q) => q.model === p.model && q.inpaint) || null;
+}
+
+/// Whether a masked request runs with the inpaint LoRA (the server picks the model's
+/// inpainting mode for `inpaint=edit`).
+function inpaintEdit() {
+  const p = currentPreset();
+  const mode = inpaintModeOf(p);
+  if (!mode) return false;
+  return p.inpaint || $("inpaint-method").value === "edit";
+}
+
 function syncMaskUi() {
-  $("mask-blur-box").hidden = !state.maskPainted;
-  $("mask-clear").disabled = !state.maskPainted;
+  const painted = !!state.maskPainted;
+  const p = currentPreset();
+  const mode = inpaintModeOf(p);
+  $("mask-blur-box").hidden = !painted;
+  $("mask-clear").disabled = !painted;
+  // A choice only when the selected mode is not the inpainting mode itself.
+  $("inpaint-method-box").hidden = !painted || !mode || !!(p && p.inpaint);
+  if (mode && p && !p.inpaint) {
+    $("inpaint-method-hint").textContent =
+      $("inpaint-method").value === "edit"
+        ? `Runs ${mode.id}: best for adding or replacing objects; describe what should be in the masked area.`
+        : "Re-samples the masked area with this mode (good for recoloring or restyling large areas).";
+  }
+  $("strength-box").hidden = painted ? inpaintEdit() : !!(p && p.inpaint);
 }
 
 function clearMask() {
@@ -741,6 +794,27 @@ function initMask() {
       syncMaskUi();
     }
   };
+  // The brush outline follows the pointer at the painted size (the brush is in screen pixels).
+  const editor = $("mask-editor");
+  const cursor = $("brush-cursor");
+  const moveCursor = (e) => {
+    const r = editor.getBoundingClientRect();
+    cursor.style.left = `${e.clientX - r.left}px`;
+    cursor.style.top = `${e.clientY - r.top}px`;
+    cursor.hidden = e.pointerType === "touch";
+  };
+  canvas.addEventListener("pointerenter", moveCursor);
+  canvas.addEventListener("pointerleave", () => { cursor.hidden = true; });
+  canvas.addEventListener("pointermove", moveCursor);
+  const syncCursor = () => {
+    const size = Number($("mask-brush").value);
+    cursor.style.width = cursor.style.height = `${size}px`;
+    cursor.classList.toggle("erase", $("mask-erase").checked);
+  };
+  $("mask-brush").addEventListener("input", syncCursor);
+  $("mask-erase").addEventListener("change", syncCursor);
+  syncCursor();
+  initMaskDialog(syncCursor);
   canvas.addEventListener("pointerdown", (e) => {
     if (e.button !== 0) return;
     e.preventDefault();
@@ -758,8 +832,153 @@ function initMask() {
   canvas.addEventListener("pointerup", end);
   canvas.addEventListener("pointercancel", end);
   $("mask-clear").addEventListener("click", clearMask);
+  $("inpaint-method").addEventListener("change", syncMaskUi);
   $("mask-blur").addEventListener("input", () => {
     $("mask-blur-out").value = $("mask-blur").value;
+  });
+}
+
+/// Full-screen mask painting: the editor and its tools move into a modal, sized to fit the
+/// window, and back when it closes (the same canvas: nothing to copy).
+function initMaskDialog(syncCursor) {
+  const dialog = $("mask-dialog");
+  const editor = $("mask-editor");
+  const tools = $("mask-tools");
+  const img = $("init-img");
+  const home = { editor: editor.parentNode, before: editor.nextSibling };
+  const toolsHome = { parent: tools.parentNode, before: tools.nextSibling };
+  const fit = () => {
+    if (!dialog.open || !img.naturalWidth) return;
+    const stage = $("mask-dialog-stage");
+    const pad = 24;
+    const scale = Math.min(
+      (stage.clientWidth - pad) / img.naturalWidth,
+      (stage.clientHeight - pad) / img.naturalHeight,
+    );
+    img.style.width = `${Math.floor(img.naturalWidth * scale)}px`;
+    img.style.height = `${Math.floor(img.naturalHeight * scale)}px`;
+  };
+  $("mask-fullscreen").addEventListener("click", () => {
+    $("mask-dialog-stage").appendChild(editor);
+    $("mask-dialog-tools").appendChild(tools);
+    dialog.showModal();
+    fit();
+  });
+  dialog.addEventListener("close", () => {
+    img.style.width = img.style.height = "";
+    home.editor.insertBefore(editor, home.before);
+    toolsHome.parent.insertBefore(tools, toolsHome.before);
+    $("brush-cursor").hidden = true;
+  });
+  $("mask-dialog-done").addEventListener("click", () => dialog.close());
+  window.addEventListener("resize", fit);
+  // [ and ] resize the brush (in the dialog, or anywhere while the init image is shown).
+  document.addEventListener("keydown", (e) => {
+    if (e.key !== "[" && e.key !== "]") return;
+    if (!dialog.open && $("init-preview").hidden) return;
+    if (e.target.closest && e.target.closest("input[type=text], input[type=number], textarea")) return;
+    const brush = $("mask-brush");
+    // About 15% a press, at least one pixel.
+    const cur = Number(brush.value);
+    const v = e.key === "]"
+      ? Math.max(cur + 1, Math.round(cur * 1.15))
+      : Math.min(cur - 1, Math.round(cur / 1.15));
+    brush.value = Math.min(Number(brush.max), Math.max(Number(brush.min), v));
+    syncCursor();
+    e.preventDefault();
+  });
+}
+
+// ---------- init image from the clipboard ----------
+
+/// Reads a blob as a data URL.
+function blobToDataUrl(blob) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(reader.result);
+    reader.onerror = () => reject(reader.error);
+    reader.readAsDataURL(blob);
+  });
+}
+
+/// Whether the init image can be set here (img2img / inpainting is shown).
+function initBoxUsable() {
+  return !$("init-box").hidden;
+}
+
+/// The first image on the clipboard (the async Clipboard API), or `null`.
+async function clipboardImage() {
+  const items = await navigator.clipboard.read();
+  for (const item of items) {
+    const type = item.types.find((t) => t.startsWith("image/"));
+    if (type) return item.getType(type);
+  }
+  return null;
+}
+
+/// The "Paste image" button: shown when the clipboard holds an image. Reading the clipboard
+/// needs a secure context (HTTPS or localhost) and, in Chromium, the clipboard-read
+/// permission: once granted the button follows the clipboard (checked when the window gets
+/// the focus); before that it is shown and asks on click. Without the API (plain HTTP on the
+/// network) only Ctrl+V / ⌘V works.
+async function syncPasteButton() {
+  const button = $("init-paste");
+  if (!navigator.clipboard || !navigator.clipboard.read) {
+    button.hidden = true;
+    return;
+  }
+  let granted = false;
+  try {
+    granted = (await navigator.permissions.query({ name: "clipboard-read" })).state === "granted";
+  } catch { /* Firefox and Safari: no such permission; they ask on read */ }
+  if (!granted) {
+    button.hidden = false;
+    return;
+  }
+  try {
+    button.hidden = !(await clipboardImage());
+  } catch {
+    button.hidden = true;
+  }
+}
+
+async function pasteFromButton() {
+  try {
+    const blob = await clipboardImage();
+    if (!blob) {
+      $("init-paste").hidden = true;
+      return showError("The clipboard has no image.");
+    }
+    useInitBlob(blob);
+  } catch (e) {
+    showError("Could not read the clipboard: " + (e && e.message ? e.message : e));
+  }
+}
+
+async function useInitBlob(blob) {
+  setInitImage(await blobToDataUrl(blob));
+  $("init-box").open = true;
+}
+
+function initPaste() {
+  $("init-paste").addEventListener("click", pasteFromButton);
+  window.addEventListener("focus", syncPasteButton);
+  document.addEventListener("visibilitychange", () => {
+    if (!document.hidden) syncPasteButton();
+  });
+  $("init-box").addEventListener("toggle", syncPasteButton);
+  syncPasteButton();
+  // Ctrl+V / ⌘V anywhere on the page (not into a text field) with an image: the init image.
+  document.addEventListener("paste", (e) => {
+    if (!initBoxUsable() || $("crop-dialog").open) return;
+    const file = [...(e.clipboardData ? e.clipboardData.files : [])].find((f) => f.type.startsWith("image/"));
+    if (!file) return;
+    const t = e.target;
+    const typing = t && t.closest && t.closest("textarea, input:not([type=file]):not([type=checkbox]):not([type=range])");
+    // Text fields still take text; an image has nowhere else to go there either.
+    if (typing && e.clipboardData.types.includes("text/plain")) return;
+    e.preventDefault();
+    useInitBlob(file);
   });
 }
 
@@ -1267,7 +1486,12 @@ function showInViewer(item) {
   if (p.init_image) {
     rows.push([
       p.mask_image ? "Inpainting" : "Init image",
-      `strength ${Number(p.strength).toFixed(2)}${p.mask_image ? `, edge blur ${p.mask_blur ?? 8} px` : ""}`,
+      [
+        p.inpaint === "edit" || p.strength == null ? "inpaint LoRA" : `strength ${Number(p.strength).toFixed(2)}`,
+        p.mask_image ? `edge blur ${p.mask_blur ?? 8} px` : null,
+      ]
+        .filter(Boolean)
+        .join(", "),
     ]);
   }
   if (p.upscale) {
@@ -1383,6 +1607,7 @@ function init() {
   });
   $("init-clear").addEventListener("click", () => setInitImage(null));
   initMask();
+  initPaste();
   $("ref-file").addEventListener("change", () => addRefFiles($("ref-file").files));
   initCrop();
   $("clear").addEventListener("click", clearAll);

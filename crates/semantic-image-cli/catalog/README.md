@@ -50,6 +50,10 @@ files:                              # model files by id
 references:                         # reference-image recipes (a mode's `reference`)
   reid: { recipe: reid-r32, adapter: reid-adapter, adapter_strength: 1.0,
           vision: vision-projector, max_images: 3, validated_images: 1 }
+  # recipe inpaint-edit: an inpainting mode (an init image and a mask; the masked-out image
+  # is the one view), chosen automatically for a masked edit on the model's other modes.
+  inpaint: { recipe: inpaint-edit, adapter: inpaint-adapter, adapter_strength: 1.0,
+             vision: vision-projector, max_images: 1, validated_images: 1 }
 
 prompts:                            # example prompts by id (offered by the UI, never applied)
   demo: A lighthouse on a cliff at dusk.

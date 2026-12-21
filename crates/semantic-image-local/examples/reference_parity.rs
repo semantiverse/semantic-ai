@@ -219,6 +219,7 @@ fn main() -> R<()> {
             adapter: arg("adapter").into(),
             adapter_strength: inputs["lora_strength"].as_f64().unwrap_or(1.0) as f32,
             vision: arg("vision").into(),
+            recipe: semantic_image_local::reference::REID,
         }),
     };
     let loader = semantic_image_local::Krea2Loader::new(paths.clone())?;

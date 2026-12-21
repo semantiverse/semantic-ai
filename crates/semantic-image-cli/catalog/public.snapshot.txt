@@ -216,6 +216,69 @@ Preset {
     discovered: false,
 }
 Preset {
+    name: "krea2turbo-inpaint",
+    model: "krea2turbo",
+    model_name: "Krea 2 Turbo",
+    mode: "inpaint",
+    default_mode: false,
+    model_description: "Krea 2 Turbo (distilled for 8 steps), Q4_0.",
+    description: "Repaints the masked area of an image (Krea 2 inpaint edit LoRA): describe what should be there; the rest of the image is kept pixel for pixel. 8 Euler / simple steps at cfg 1.",
+    family: Krea2,
+    dit: ModelFile {
+        kind: Dit,
+        reference: "hf://molbal/krea2-gguf/krea2_turbo_bf16-Q4_0.gguf",
+        local_names: [
+            "krea2_turbo_bf16-Q4_0.gguf",
+        ],
+        size_gb: 8.3,
+    },
+    loras: [],
+    steps: 8,
+    cfg: 1.0,
+    sampler: Euler,
+    scheduler: Simple,
+    shift: Some(
+        1.15,
+    ),
+    width: 1024,
+    height: 1024,
+    negative: None,
+    cfg_until: None,
+    uncond_skip: None,
+    prompt_prefix: None,
+    example_prompt: Some(
+        "A casual smartphone photo of a red fox sitting in a snowy forest, natural light.",
+    ),
+    multires: None,
+    reference: Some(
+        ReferenceCap {
+            recipe: "inpaint-edit",
+            adapter: ModelFile {
+                kind: Adapter,
+                reference: "hf://Cierpliwy/krea2-inpaint-edit/krea2_inpaint_edit_v2_17500.safetensors@30b1c7cf9eab338239c4a50ea331218f4e0ce2d1",
+                local_names: [
+                    "krea2_inpaint_edit_v2_17500.safetensors",
+                ],
+                size_gb: 0.46,
+            },
+            adapter_strength: 1.0,
+            vision: ModelFile {
+                kind: Vision,
+                reference: "hf://Qwen/Qwen3-VL-4B-Instruct-GGUF/mmproj-Qwen3VL-4B-Instruct-F16.gguf",
+                local_names: [
+                    "mmproj-Qwen3VL-4B-Instruct-F16.gguf",
+                    "qwen3vl_4b_bf16.safetensors",
+                    "qwen3vl_4b_fp8_scaled.safetensors",
+                ],
+                size_gb: 0.84,
+            },
+            max_images: 1,
+            validated_images: 1,
+        },
+    ),
+    discovered: false,
+}
+Preset {
     name: "krea2raw-quality",
     model: "krea2raw",
     model_name: "Krea 2 Raw",

@@ -643,6 +643,16 @@ impl Resolver<'_> {
             .get(id)
             .with_context(|| format!("{at}: unknown reference {id:?} (not in `references`)"))?;
         let at = format!("references.{id}");
+        if semantic_image_local::reference::recipe_by_name(&r.recipe).is_none() {
+            let known: Vec<_> = semantic_image_local::reference::RECIPES
+                .iter()
+                .map(|r| r.name)
+                .collect();
+            bail!(
+                "{at}.recipe: unknown recipe {:?} (known: {known:?})",
+                r.recipe
+            );
+        }
         Ok(ReferenceCap {
             recipe: leak(r.recipe.clone()),
             adapter: self.file(&format!("{at}.adapter"), &r.adapter)?,

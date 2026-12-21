@@ -12,16 +12,26 @@ use crate::pipeline::{BoxEncoder, CancelToken, PipelineOptions, Progress};
 use crate::reference::{self, Cached, ModelIds, ReferenceImage, ReferenceRecipe};
 use crate::{BoxVisionEncoder, Error, RefCache, Result, VisionFeatures};
 
-/// A view of an input value with an optional crop.
-fn view(value: &Value, crop: Option<CropRect>) -> Result<ReferenceImage> {
+/// A view of an input value with an optional crop, sized by the recipe.
+fn view(value: &Value, crop: Option<CropRect>, recipe: &ReferenceRecipe) -> Result<ReferenceImage> {
+    let prep = &recipe.prep;
     match (value, crop) {
-        (Value::Input(InputImage::Reference(r)), None) => Ok(r.clone()),
+        // Prepared by the request parser with the ReID sizing.
+        (Value::Input(InputImage::Reference(r)), None) if recipe.name == reference::REID.name => {
+            Ok(r.clone())
+        }
+        (Value::Input(InputImage::Reference(_)), None) => Err(Error::invalid_input(format!(
+            "the {} recipe needs the source image, not a prepared reference view",
+            recipe.name
+        ))),
         (Value::Input(InputImage::Reference(_)), Some(_)) => Err(Error::invalid_input(
             "a prepared reference view cannot be cropped again",
         )),
-        (Value::Input(InputImage::Source(s)), crop) => ReferenceImage::new(s.clone(), crop),
+        (Value::Input(InputImage::Source(s)), crop) => {
+            ReferenceImage::with_prep(s.clone(), crop, prep)
+        }
         (Value::Input(InputImage::Rgb(i)) | Value::Image(i), crop) => {
-            ReferenceImage::new(SourceImage::from_rgb(i.clone()), crop)
+            ReferenceImage::with_prep(SourceImage::from_rgb(i.clone()), crop, prep)
         }
         (other, _) => Err(Error::invalid_input(format!(
             "a reference view must be an image, got {}",
@@ -41,7 +51,7 @@ pub fn prepare(
         .iter()
         .enumerate()
         .map(|(i, v)| {
-            let image = view(v, crops.get(i).copied().flatten())?;
+            let image = view(v, crops.get(i).copied().flatten(), recipe)?;
             reference::prepare(&image, recipe)
         })
         .collect::<Result<Vec<_>>>()?;

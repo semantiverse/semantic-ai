@@ -19,7 +19,10 @@
 //!   kept pixel for pixel: transparent pixels of the mask (alpha 0, as OpenAI's), or white ones
 //!   of an opaque mask, are repainted; the strength then defaults to
 //!   [`DEFAULT_INPAINT_STRENGTH`], and `mask_blur` (extension, pixels, default
-//!   [`semantic_image_local::DEFAULT_MASK_BLUR`]) softens the seam.
+//!   [`semantic_image_local::DEFAULT_MASK_BLUR`]) softens the seam. On a model with an
+//!   inpainting mode (`krea2turbo-inpaint`: the Krea 2 inpaint edit LoRA, far better at adding
+//!   or replacing objects) a masked edit runs that mode, which ignores the strength;
+//!   `inpaint=mask` (extension) keeps the chosen mode's masked sampling instead.
 //! - `GET /v1/models`, `GET /v1/models/{id}`: the served presets.
 //! - `GET /v1/images/{file}`: images of `response_format=url`, held in memory only (random
 //!   128-bit ids, no key needed; expire after a TTL, LRU-evicted beyond a size cap, then 404).
@@ -376,6 +379,9 @@ struct Params {
     lora: Option<String>,
     // Edits only: `init` (img2img, the default for a single image) or `reference`.
     image_mode: Option<String>,
+    /// Inpainting (with a mask): `edit` (the model's inpainting mode, the default when it
+    /// has one) or `mask` (masked sampling with the chosen mode).
+    inpaint: Option<String>,
     strength: Option<f32>,
     /// Inpainting: the blur of the mask's edge in pixels.
     mask_blur: Option<u32>,
@@ -430,6 +436,7 @@ impl Params {
                 self.cache_max_consecutive = Some(num("cache_max_consecutive", &value)?)
             }
             "image_mode" => self.image_mode = Some(value),
+            "inpaint" => self.inpaint = Some(value),
             "lora" => self.lora = Some(value),
             "strength" => self.strength = Some(num("strength", &value)?),
             "mask_blur" => self.mask_blur = Some(num("mask_blur", &value)?),
@@ -848,14 +855,14 @@ fn edit_target(cfg: &ServeConfig, p: &Params, images: usize) -> Result<(usize, b
     let i = select_preset(cfg, p.model.as_deref(), p.quality.as_deref())?;
     let preset = cfg.registry.preset(i);
     match p.image_mode.as_deref() {
-        None | Some("reference") if preset.reference.is_some() => {
+        None | Some("reference") if preset.takes_references() => {
             check_references(cfg, i, images)?;
             Ok((i, true))
         }
         Some("reference") => {
             let target = (0..cfg.registry.len()).find(|&j| {
                 let q = cfg.registry.preset(j);
-                q.model == preset.model && q.reference.is_some()
+                q.model == preset.model && q.takes_references()
             });
             let Some(j) = target else {
                 return Err(ApiError::invalid(
@@ -870,7 +877,7 @@ fn edit_target(cfg: &ServeConfig, p: &Params, images: usize) -> Result<(usize, b
             check_references(cfg, j, images)?;
             Ok((j, true))
         }
-        Some("init") if preset.reference.is_some() => Err(ApiError::invalid(
+        Some("init") if preset.takes_references() => Err(ApiError::invalid(
             "image_mode",
             format!(
                 "{} takes reference images, not an init image; choose another mode for img2img",
@@ -897,7 +904,7 @@ fn edit_target(cfg: &ServeConfig, p: &Params, images: usize) -> Result<(usize, b
 fn reference_presets(cfg: &ServeConfig) -> String {
     let names: Vec<_> = (0..cfg.registry.len())
         .map(|j| cfg.registry.preset(j))
-        .filter(|q| q.reference.is_some())
+        .filter(|q| q.takes_references())
         .map(|q| q.name)
         .collect();
     match names.is_empty() {
@@ -906,11 +913,82 @@ fn reference_presets(cfg: &ServeConfig) -> String {
     }
 }
 
+/// The preset of an inpainting request (with a mask), set as `p.model`: the model's
+/// inpainting mode (the edit LoRA) unless `inpaint=mask` asks for masked sampling, or the
+/// model has none. Without a mask an inpainting mode is refused.
+fn inpaint_target(cfg: &ServeConfig, p: &mut Params, mask: bool) -> Result<(), ApiError> {
+    let i = select_preset(cfg, p.model.as_deref(), p.quality.as_deref())?;
+    let preset = cfg.registry.preset(i);
+    let method = p.inpaint.as_deref();
+    if !matches!(method, None | Some("edit") | Some("mask")) {
+        return Err(ApiError::invalid(
+            "inpaint",
+            format!(
+                "invalid inpaint {:?}; expected edit or mask",
+                method.unwrap_or_default()
+            ),
+        ));
+    }
+    if !mask {
+        if preset.inpaint_mode() {
+            return Err(ApiError::invalid(
+                "mask",
+                format!(
+                    "{} repaints a masked area: give an image and a mask (/v1/images/edits)",
+                    preset.name
+                ),
+            ));
+        }
+        return Ok(());
+    }
+    if method == Some("mask") {
+        if preset.inpaint_mode() {
+            return Err(ApiError::invalid(
+                "inpaint",
+                format!(
+                    "{} inpaints with its edit LoRA; choose another mode for inpaint=mask",
+                    preset.name
+                ),
+            ));
+        }
+        return Ok(());
+    }
+    let target = match preset.inpaint_mode() {
+        true => Some(i),
+        false => (0..cfg.registry.len()).find(|&j| {
+            let q = cfg.registry.preset(j);
+            q.model == preset.model && q.inpaint_mode()
+        }),
+    };
+    match target {
+        Some(j) => {
+            let q = cfg.registry.preset(j);
+            if j != i {
+                // The mode's own sampling, not the other mode's.
+                p.steps = None;
+                p.cfg = None;
+                p.sampler = None;
+                p.scheduler = None;
+            }
+            p.model = Some(q.name.to_string());
+            Ok(())
+        }
+        None if method == Some("edit") => Err(ApiError::invalid(
+            "inpaint",
+            format!(
+                "{} has no inpainting mode (inpaint=edit)",
+                preset.model_name
+            ),
+        )),
+        None => Ok(()),
+    }
+}
+
 /// Whether preset `i` takes `n` reference images (a reference mode needs at least one).
 fn check_references(cfg: &ServeConfig, i: usize, n: usize) -> Result<(), ApiError> {
     let preset = cfg.registry.preset(i);
     let field = "reference_images";
-    match &preset.reference {
+    match preset.reference.filter(|_| preset.takes_references()) {
         None if n > 0 => Err(ApiError::invalid(
             field,
             format!(
@@ -1136,6 +1214,8 @@ async fn generations(
         let w = w.clone();
         return Ok(workflows::generate_preset(&state, permit, &headers, &w, &params, false).await);
     }
+    let mut params = params;
+    inpaint_target(&state.cfg, &mut params, false)?;
     let (preset, req, n, url) = build(&state.cfg, &params, None)?;
     check_references(&state.cfg, preset, 0)?;
     let loras = request_loras(&state.cfg, &params)?;
@@ -1221,6 +1301,7 @@ async fn edits(
     if uploads.is_empty() {
         return Err(ApiError::invalid("image", "image is required"));
     }
+    inpaint_target(&state.cfg, &mut params, mask.is_some())?;
     let (target, references) = edit_target(&state.cfg, &params, uploads.len())?;
     if references && mask.is_some() {
         return Err(ApiError::invalid(

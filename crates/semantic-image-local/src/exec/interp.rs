@@ -91,7 +91,7 @@ fn latents_of(v: &Value) -> Result<Vec<Tensor>> {
     }
 }
 
-fn pixels_of(v: &Value) -> Result<Tensor> {
+pub(crate) fn pixels_of(v: &Value) -> Result<Tensor> {
     match v {
         Value::Pixels(t) => Ok(t.clone()),
         Value::Image(i) => pixel::to_pixels(i),
@@ -183,6 +183,14 @@ impl Run<'_, '_> {
                     }
                 };
                 self.set(*out, Value::Mask(pixel::fit_mask(&rgb, fit)?));
+            }
+            Op::FillMask { image, mask, out } => {
+                let px = pixels_of(take(&self.slots, *image)?)?;
+                let Value::Mask(m) = take(&self.slots, *mask)? else {
+                    return Err(Error::invalid_input("expected a mask"));
+                };
+                let filled = pixel::fill_mask(&px, m)?;
+                self.set(*out, Value::Image(filled));
             }
             Op::Composite {
                 images,

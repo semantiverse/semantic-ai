@@ -109,6 +109,7 @@ fn paths(a: &Args, with_refs: bool) -> ModelPaths {
                 .get("strength")
                 .map_or(1.0, |s| s.parse().expect("strength")),
             vision: a.req("vision").into(),
+            recipe: semantic_image_local::reference::REID,
         }),
     }
 }

@@ -179,7 +179,7 @@ pub const CROP: &[&str] = &["disabled", "center"];
 pub const ENABLE: &[&str] = &["enable", "disable"];
 pub const DISABLE: &[&str] = &["disable", "enable"];
 pub const REF_METHODS: &[&str] = &["index_timestep_zero", "index"];
-pub const RECIPES: &[&str] = &["reid-r32"];
+pub const RECIPES: &[&str] = &["reid-r32", "inpaint-edit"];
 
 const fn node(
     class: &'static str,
@@ -570,6 +570,14 @@ pub static NODES: &[NodeSpec] = &[
         &[Image],
         "A joint reference latent's image: its own size scaled down to max_pixels / count, \
          then fit-covered.",
+    ),
+    native(
+        "SIMaskFill",
+        Cat::Image,
+        &[req("image", Image), req("mask", Mask)],
+        &[Image],
+        "The image with its masked area (mask at least 0.5) painted black: the input of the \
+         Krea 2 inpaint edit LoRA. The mask (an SIFitMask) must have the image's size.",
     ),
     native(
         "SIReferenceAdapter",

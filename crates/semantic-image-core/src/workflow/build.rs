@@ -38,6 +38,11 @@ pub struct InitDesc {
 pub struct MaskDesc {
     pub input: String,
     pub blur: u32,
+    /// Edit inpainting with this reference recipe (the Krea 2 inpaint edit LoRA): the init
+    /// image with the masked area painted black is the reference, sampled from noise at
+    /// full strength (the strength is ignored), then composited. `None`: masked sampling of
+    /// the init latent (`SetLatentNoiseMask`).
+    pub edit: Option<String>,
 }
 
 /// Reference views (in order) for a recipe.
@@ -121,6 +126,9 @@ pub mod ids {
     pub const MODEL_SAMPLING: &str = "20";
     pub const REF_ADAPTER: &str = "21";
     pub const SKIP_LAYER_GUIDANCE: &str = "22";
+    /// Edit inpainting: the unblurred mask and the masked-out init image.
+    pub const MASK_SHARP: &str = "23";
+    pub const MASK_FILL: &str = "24";
     pub const REF_SET: &str = "30";
     pub const INIT_LOAD: &str = "40";
     pub const INIT_FIT: &str = "41";
@@ -173,6 +181,9 @@ pub fn request_graph(
         .as_ref()
         .filter(|i| (i.strength as f64 <= 0.9999 || i.mask.is_some()) && i.strength > 0.0);
     let mask = init.and_then(|i| i.mask.as_ref());
+    let edit = mask.and_then(|m| m.edit.clone());
+    // The init latent of the sampler (edit inpainting samples from noise).
+    let latent_init = init.filter(|_| edit.is_none());
     let file = |f: &FileRef| lit(f.as_input());
 
     g.add(Node::new(VAE, "VAELoader").with("vae_name", file(&set.vae)));
@@ -243,7 +254,11 @@ pub fn request_graph(
             );
             model = SKIP_LAYER_GUIDANCE.to_string();
         }
-        if let (Some(r), Some(_)) = (&set.reference, &job.references) {
+        if let Some(r) = set
+            .reference
+            .as_ref()
+            .filter(|_| job.references.is_some() || edit.is_some())
+        {
             g.add(
                 Node::new(REF_ADAPTER, "SIReferenceAdapter")
                     .with("model", link(&model, 0))
@@ -271,36 +286,77 @@ pub fn request_graph(
 
         // Conditioning.
         let mut positive = POSITIVE.to_string();
-        match &job.references {
-            Some(r) => {
-                let mut set_node =
-                    Node::new(REF_SET, "SIReferenceSet").with("recipe", lit(r.recipe.clone()));
-                for (i, input) in r.inputs.iter().enumerate() {
-                    let id = (REF_LOAD_BASE + i as u32).to_string();
-                    g.add(Node::new(id.clone(), "LoadImage").with("image", lit(input.clone())));
-                    set_node = set_node.with(&format!("image_{}", i + 1), link(&id, 0));
-                    if let Some(Some(c)) = r.crops.get(i) {
-                        set_node = set_node.with(
-                            &format!("crop_{}", i + 1),
-                            lit(format!("{},{},{},{}", c.x, c.y, c.width, c.height)),
-                        );
-                    }
-                }
-                g.add(set_node);
+        if let (Some(recipe), Some(i), Some(m)) = (&edit, init, mask) {
+            g.add(Node::new(INIT_LOAD, "LoadImage").with("image", lit(i.input.clone())));
+            g.add(
+                Node::new(INIT_FIT, "SIFitCover")
+                    .with("image", link(INIT_LOAD, 0))
+                    .with("width", lit(job.width))
+                    .with("height", lit(job.height)),
+            );
+            g.add(
+                Node::new(MASK_LOAD, "LoadImageMask")
+                    .with("image", lit(m.input.clone()))
+                    .with("channel", lit("red")),
+            );
+            for (id, blur) in [(MASK_SHARP, 0), (MASK_FIT, m.blur)] {
                 g.add(
-                    Node::new(POSITIVE, "SIReferenceEncode")
-                        .with("clip", link(CLIP, 0))
-                        .with("vae", link(VAE, 0))
-                        .with("refs", link(REF_SET, 0))
-                        .with("text", lit(job.prompt.clone())),
+                    Node::new(id, "SIFitMask")
+                        .with("mask", link(MASK_LOAD, 0))
+                        .with("width", lit(job.width))
+                        .with("height", lit(job.height))
+                        .with("blur", lit(blur)),
                 );
             }
-            None => {
-                g.add(
-                    Node::new(POSITIVE, "CLIPTextEncode")
-                        .with("clip", link(CLIP, 0))
-                        .with("text", lit(job.prompt.clone())),
-                );
+            g.add(
+                Node::new(MASK_FILL, "SIMaskFill")
+                    .with("image", link(INIT_FIT, 0))
+                    .with("mask", link(MASK_SHARP, 0)),
+            );
+            g.add(
+                Node::new(REF_SET, "SIReferenceSet")
+                    .with("recipe", lit(recipe.clone()))
+                    .with("image_1", link(MASK_FILL, 0)),
+            );
+            g.add(
+                Node::new(POSITIVE, "SIReferenceEncode")
+                    .with("clip", link(CLIP, 0))
+                    .with("vae", link(VAE, 0))
+                    .with("refs", link(REF_SET, 0))
+                    .with("text", lit(job.prompt.clone())),
+            );
+        } else {
+            match &job.references {
+                Some(r) => {
+                    let mut set_node =
+                        Node::new(REF_SET, "SIReferenceSet").with("recipe", lit(r.recipe.clone()));
+                    for (i, input) in r.inputs.iter().enumerate() {
+                        let id = (REF_LOAD_BASE + i as u32).to_string();
+                        g.add(Node::new(id.clone(), "LoadImage").with("image", lit(input.clone())));
+                        set_node = set_node.with(&format!("image_{}", i + 1), link(&id, 0));
+                        if let Some(Some(c)) = r.crops.get(i) {
+                            set_node = set_node.with(
+                                &format!("crop_{}", i + 1),
+                                lit(format!("{},{},{},{}", c.x, c.y, c.width, c.height)),
+                            );
+                        }
+                    }
+                    g.add(set_node);
+                    g.add(
+                        Node::new(POSITIVE, "SIReferenceEncode")
+                            .with("clip", link(CLIP, 0))
+                            .with("vae", link(VAE, 0))
+                            .with("refs", link(REF_SET, 0))
+                            .with("text", lit(job.prompt.clone())),
+                    );
+                }
+                None => {
+                    g.add(
+                        Node::new(POSITIVE, "CLIPTextEncode")
+                            .with("clip", link(CLIP, 0))
+                            .with("text", lit(job.prompt.clone())),
+                    );
+                }
             }
         }
         match job.unguided() {
@@ -361,7 +417,7 @@ pub fn request_graph(
             .multires
             .as_ref()
             .map_or((job.width, job.height), |m| (m.width, m.height));
-        let latent = match init {
+        let latent = match latent_init {
             Some(i) => {
                 g.add(Node::new(INIT_LOAD, "LoadImage").with("image", lit(i.input.clone())));
                 g.add(
@@ -440,13 +496,16 @@ pub fn request_graph(
                         .with("seed", lit(job.seed))
                         .with("steps", lit(job.steps))
                         .with("latent_image", link(latent, 0))
-                        .with("denoise", lit(init.map_or(1.0, |i| i.strength as f64))),
+                        .with(
+                            "denoise",
+                            lit(latent_init.map_or(1.0, |i| i.strength as f64)),
+                        ),
                 );
                 SAMPLER
             }
             Some(m) => {
                 // An img2img pair runs the tail of the longer schedule (ComfyUI's denoise).
-                let total = match init {
+                let total = match latent_init {
                     Some(i) => super::fuse::denoise_total(job.steps, i.strength),
                     None => job.steps as u64,
                 };

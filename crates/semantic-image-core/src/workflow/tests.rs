@@ -707,6 +707,17 @@ fn base_set() -> ModelSetRef {
     }
 }
 
+fn ref_set() -> ModelSetRef {
+    ModelSetRef {
+        reference: Some(RefAdapterRef {
+            adapter: FileRef::Name("/m/krea2_inpaint_edit.safetensors".into()),
+            strength: 1.0,
+            vision: Some(FileRef::Name("/m/mmproj.gguf".into())),
+        }),
+        ..base_set()
+    }
+}
+
 fn scenarios() -> Vec<(&'static str, JobDescription)> {
     let mr = |mode| build::MultiResDesc {
         width: 640,
@@ -724,6 +735,7 @@ fn scenarios() -> Vec<(&'static str, JobDescription)> {
         mask: Some(build::MaskDesc {
             input: "mask".into(),
             blur: 8,
+            edit: None,
         }),
         ..init(s)
     };
@@ -1127,6 +1139,7 @@ fn inpainting_fuses_mask_sample_and_composite() {
             mask: Some(build::MaskDesc {
                 input: "mask".into(),
                 blur: 6,
+                edit: None,
             }),
         }),
         ..base_job()
@@ -1187,6 +1200,71 @@ fn inpainting_fuses_mask_sample_and_composite() {
 }
 
 #[test]
+fn edit_inpainting_fills_the_reference_and_composites() {
+    let job = JobDescription {
+        init: Some(build::InitDesc {
+            input: "init".into(),
+            strength: 0.5,
+            mask: Some(build::MaskDesc {
+                input: "mask".into(),
+                blur: 8,
+                edit: Some("inpaint-edit".into()),
+            }),
+        }),
+        ..base_job()
+    };
+    let g = build::request_graph(&job, &ref_set(), Some(ModelFamily::Krea2));
+    // Sampled from noise at full strength, with the masked-out init image as reference.
+    assert!(g.node(build::ids::NOISE_MASK).is_none());
+    assert!(g.node(build::ids::INIT_ENCODE).is_none());
+    assert_eq!(
+        g.node(build::ids::SAMPLER).unwrap().inputs["denoise"],
+        Input::lit(1.0)
+    );
+    let (ops, _) = compile_ok(&g);
+    let find = |f: &dyn Fn(&Op) -> bool| ops.ops.iter().position(|o| f(&o.op)).unwrap();
+    let Op::FillMask {
+        image: filled_from,
+        mask: sharp,
+        out: filled,
+    } = ops.ops[find(&|o| matches!(o, Op::FillMask { .. }))].op
+    else {
+        unreachable!()
+    };
+    let Op::PrepareReferences { recipe, inputs, .. } =
+        &ops.ops[find(&|o| matches!(o, Op::PrepareReferences { .. }))].op
+    else {
+        unreachable!()
+    };
+    assert_eq!(
+        (recipe.as_str(), inputs.as_slice()),
+        ("inpaint-edit", &[filled][..])
+    );
+    let Op::Sample { init, mask, .. } = &ops.ops[find(&|o| matches!(o, Op::Sample { .. }))].op
+    else {
+        unreachable!()
+    };
+    assert_eq!((*init, *mask), (None, None));
+    let Op::Composite {
+        destination,
+        mask: soft,
+        ..
+    } = ops.ops[find(&|o| matches!(o, Op::Composite { .. }))].op
+    else {
+        unreachable!()
+    };
+    assert_eq!(destination, filled_from);
+    assert_ne!(soft, sharp);
+    let blur = |slot| {
+        ops.ops.iter().find_map(|o| match &o.op {
+            Op::Mask { fit, out, .. } if *out == slot => Some(fit.blur),
+            _ => None,
+        })
+    };
+    assert_eq!((blur(sharp), blur(soft)), (Some(0), Some(8)));
+}
+
+#[test]
 fn inpainting_errors() {
     let job = JobDescription {
         init: Some(build::InitDesc {
@@ -1195,6 +1273,7 @@ fn inpainting_errors() {
             mask: Some(build::MaskDesc {
                 input: "mask".into(),
                 blur: 0,
+                edit: None,
             }),
         }),
         ..base_job()

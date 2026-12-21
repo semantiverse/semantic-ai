@@ -1050,6 +1050,28 @@
       ]
     },
     {
+      "category": "image",
+      "class": "SIMaskFill",
+      "doc": "The image with its masked area (mask at least 0.5) painted black: the input of the Krea 2 inpaint edit LoRA. The mask (an SIFitMask) must have the image's size.",
+      "inputs": [
+        {
+          "name": "image",
+          "required": true,
+          "type": "IMAGE"
+        },
+        {
+          "name": "mask",
+          "required": true,
+          "type": "MASK"
+        }
+      ],
+      "native": true,
+      "output_node": false,
+      "outputs": [
+        "IMAGE"
+      ]
+    },
+    {
       "category": "reference",
       "class": "SIReferenceAdapter",
       "doc": "Attaches a reference recipe's adapter unmerged and names its vision tower.",
@@ -1125,7 +1147,8 @@
           "required": true,
           "type": "COMBO",
           "values": [
-            "reid-r32"
+            "reid-r32",
+            "inpaint-edit"
           ]
         },
         {

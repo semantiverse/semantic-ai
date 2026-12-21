@@ -523,6 +523,17 @@ impl<'a> Fuser<'a> {
                 self.emit(Op::LoadInput { name, out }, vec![n.id.clone()]);
                 out
             }
+            "SIMaskFill" => {
+                let (src, s) = self.need(n, "image")?;
+                let image = self.image(src, s)?;
+                let (mn, ms) = self.need(n, "mask")?;
+                // The fill checks at run time that the mask has the image's size.
+                let size = |k: &str| mn.i64(k).clamp(0, u32::MAX as i64) as u32;
+                let mask = self.mask(mn, ms, (size("width"), size("height")))?;
+                let out = self.slot();
+                self.emit(Op::FillMask { image, mask, out }, vec![n.id.clone()]);
+                out
+            }
             "VAEDecode" | "VAEDecodeTiled" => {
                 self.unsupported(
                     n,
@@ -1919,31 +1930,18 @@ impl Fuser<'_> {
         );
         let mut images = decoded;
         if let Some(c) = composite {
-            let Some(spec) = self.ops.iter().find_map(|o| match &o.op {
-                Op::Sample {
-                    spec,
-                    mask: Some(m),
-                    ..
-                } => Some((spec.width, spec.height, *m)),
+            // After a masked sampler (SetLatentNoiseMask) or a whole-image edit (the edit
+            // inpainting LoRA, on a masked-out reference): either way the unmasked area is
+            // the destination's pixels.
+            let Some(size) = self.ops.iter().rev().find_map(|o| match &o.op {
+                Op::Sample { spec, .. } => Some((spec.width, spec.height)),
                 _ => None,
             }) else {
-                self.unsupported(
-                    c,
-                    None,
-                    "ImageCompositeMasked needs an inpainting sampler (SetLatentNoiseMask)",
-                );
+                self.unsupported(c, None, "ImageCompositeMasked needs a sampler");
                 return Err(());
             };
             let (mn, ms) = self.need(c, "mask")?;
-            let mask = self.mask(mn, ms, (spec.0, spec.1))?;
-            if mask != spec.2 {
-                self.unsupported(
-                    c,
-                    Some("mask"),
-                    "the composite must use the sampler's mask (SetLatentNoiseMask's)",
-                );
-                return Err(());
-            }
+            let mask = self.mask(mn, ms, size)?;
             let (dn, ds) = self.need(c, "destination")?;
             let destination = self.image(dn, ds)?;
             let out = self.slot();

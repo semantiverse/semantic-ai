@@ -141,7 +141,8 @@ fn format() -> LatentFormat {
     }
 }
 
-struct Loader(Mocks);
+/// A mock model set with its reference recipe.
+struct Loader(Mocks, semantic_image_local::ReferenceRecipe);
 
 impl ModelLoader for Loader {
     fn latent_format(&self) -> LatentFormat {
@@ -154,7 +155,7 @@ impl ModelLoader for Loader {
 
     // Every mock model set can take references; the server decides which presets do.
     fn reference_recipe(&self) -> Option<semantic_image_local::ReferenceRecipe> {
-        Some(semantic_image_local::reference::REID)
+        Some(self.1)
     }
 
     fn vision_encoder(
@@ -194,6 +195,7 @@ fn harness_with(queue: usize, api_key: Option<&str>, url_store: store::StoreLimi
         ("fast", 1),
         ("turbo", 1),
         ("krea2turbo-reference", 2),
+        ("krea2turbo-inpaint", 3),
     ]
     .into_iter()
     .map(|(n, model_set)| ServedPreset {
@@ -225,10 +227,13 @@ fn harness_ensure(
     cfg.max_upload_bytes = 1 << 20;
     let mocks = Mocks::default();
     let m = mocks.clone();
-    let factory: worker::PipelineFactory = Box::new(move |_| {
+    let factory: worker::PipelineFactory = Box::new(move |set| {
         m.loads.fetch_add(1, Ordering::SeqCst);
+        use semantic_image_local::reference::{INPAINT_EDIT, REID};
+        // The harness's inpainting mode is model set 3.
+        let recipe = if set == 3 { INPAINT_EDIT } else { REID };
         Ok(Txt2Img::with_loader(
-            Box::new(Loader(m.clone())),
+            Box::new(Loader(m.clone(), recipe)),
             PipelineOptions::new(Device::Cpu),
         ))
     });
@@ -374,7 +379,8 @@ async fn models_and_auth() {
             "stableyogi-quality",
             "krea2turbo-fast",
             "krea2turbo-turbo",
-            "krea2turbo-reference"
+            "krea2turbo-reference",
+            "krea2turbo-inpaint"
         ]
     );
     assert_eq!(
@@ -607,6 +613,72 @@ async fn edits_inpaint_with_a_mask() {
         assert_eq!(status, StatusCode::BAD_REQUEST, "{param}: {v}");
         assert_eq!(error_of(&v).1, Some(param), "{v}");
     }
+}
+
+#[tokio::test]
+async fn edits_inpaint_with_the_models_inpainting_mode() {
+    let h = harness(2, None);
+    let image = png(64, 64, |x, y| [(x * 4) as u8, (y * 4) as u8, 90], None);
+    let mask = png(64, 64, |x, _| if x >= 32 { [255; 3] } else { [0; 3] }, None);
+    let files = [("image", image.clone()), ("mask", mask.clone())];
+    // A mask on a mode of a model with an inpainting mode runs that mode.
+    let fields = [
+        ("prompt", "p"),
+        ("model", "turbo"),
+        ("size", "64x64"),
+        ("mask_blur", "0"),
+    ];
+    let (status, v) = call(&h.app, multipart(&fields, &files)).await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    assert_eq!(v["model"], "krea2turbo-inpaint");
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(v["data"][0]["b64_json"].as_str().unwrap())
+        .unwrap();
+    let out = crate::input::decode_image(&bytes, 1 << 24, 1 << 24).unwrap();
+    let src = crate::input::decode_image(&image, 1 << 24, 1 << 24).unwrap();
+    let row = |img: &semantic_image_local::RgbImage, y: usize, x0: usize, x1: usize| {
+        img.data[(y * 64 + x0) * 3..(y * 64 + x1) * 3].to_vec()
+    };
+    for y in 0..64 {
+        assert_eq!(row(&out, y, 0, 32), row(&src, y, 0, 32), "row {y}");
+    }
+    assert!((0..64).any(|y| row(&out, y, 32, 64) != row(&src, y, 32, 64)));
+    // The masked-out image was the one reference view.
+    assert_eq!(h.mocks.vision.load(Ordering::SeqCst), 1);
+
+    // inpaint=mask keeps the chosen mode (masked sampling).
+    let mut masked = fields.to_vec();
+    masked.push(("inpaint", "mask"));
+    let (status, v) = call(&h.app, multipart(&masked, &files)).await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    assert_eq!(v["model"], "krea2turbo-turbo");
+
+    // The inpainting mode needs a mask, and an image.
+    let inpaint = [("prompt", "p"), ("model", "krea2turbo-inpaint")];
+    let (status, v) = call(&h.app, multipart(&inpaint, &[("image", image.clone())])).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{v}");
+    assert_eq!(error_of(&v).1, Some("mask"), "{v}");
+    let (status, v) = call(
+        &h.app,
+        json_request(
+            "/v1/images/generations",
+            r#"{"prompt": "p", "model": "krea2turbo-inpaint"}"#,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{v}");
+    assert_eq!(error_of(&v).1, Some("mask"), "{v}");
+    // A model without an inpainting mode refuses inpaint=edit.
+    let (status, v) = call(
+        &h.app,
+        multipart(
+            &[("prompt", "p"), ("model", "quality"), ("inpaint", "edit")],
+            &files,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{v}");
+    assert_eq!(error_of(&v).1, Some("inpaint"), "{v}");
 }
 
 #[tokio::test]
@@ -1340,7 +1412,7 @@ async fn ui_demo_server() {
     let m = mocks.clone();
     let factory: worker::PipelineFactory = Box::new(move |_| {
         Ok(Txt2Img::with_loader(
-            Box::new(Loader(m.clone())),
+            Box::new(Loader(m.clone(), semantic_image_local::reference::REID)),
             PipelineOptions::new(Device::Cpu),
         ))
     });

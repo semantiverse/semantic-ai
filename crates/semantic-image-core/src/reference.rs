@@ -89,6 +89,9 @@ pub struct CropRect {
 pub struct RefRecipe {
     /// Target area of the shared resize, in pixels (0.140625 × 1024² = 384²).
     pub total_pixels: f64,
+    /// Only downscale to [`Self::total_pixels`] (the Ostris node's `_fit_area` of its VAE
+    /// branch) instead of scaling to it (`ImageScaleToTotalPixels`).
+    pub downscale_only: bool,
     /// Side multiple of the shared resize (16: VAE factor 8 × DiT patch 2).
     pub snap: u32,
     /// Area budget of the vision branch before its grid snap (384²); only downscales.
@@ -106,6 +109,7 @@ impl Default for RefRecipe {
     fn default() -> Self {
         Self {
             total_pixels: 0.140625 * 1024.0 * 1024.0,
+            downscale_only: false,
             snap: 16,
             vision_max_pixels: 384.0 * 384.0,
             vision_factor: 32,
@@ -117,8 +121,21 @@ impl Default for RefRecipe {
 }
 
 impl RefRecipe {
+    /// The generic Ostris edit node (`TextEncodeKrea2OstrisEdit`): the VAE branch fit to at
+    /// most 1024² (downscale only, sides multiples of 16), the vision branch to 384².
+    pub fn ostris_edit() -> Self {
+        Self {
+            total_pixels: 1024.0 * 1024.0,
+            downscale_only: true,
+            ..Self::default()
+        }
+    }
+
     fn hash_into(&self, h: &mut Sha256) {
         h.update(self.total_pixels.to_le_bytes());
+        if self.downscale_only {
+            h.update(b"downscale-only");
+        }
         h.update(self.snap.to_le_bytes());
         h.update(self.vision_max_pixels.to_le_bytes());
         h.update(self.vision_factor.to_le_bytes());
@@ -477,7 +494,10 @@ pub fn prepare_view(
     if let Some(r) = crop {
         px = px.crop(r);
     }
-    let (vw, vh) = scaled_size(w, h, recipe);
+    let (vw, vh) = match recipe.downscale_only {
+        true => fit_area(w, h, recipe.total_pixels, recipe.snap),
+        false => scaled_size(w, h, recipe),
+    };
     if vw < recipe.snap || vh < recipe.snap {
         return Err(Error::invalid_input(format!(
             "the reference {w}x{h} scales to nothing"

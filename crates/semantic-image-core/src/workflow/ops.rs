@@ -327,6 +327,13 @@ pub enum Op {
         fit: MaskFit,
         out: SlotId,
     },
+    /// `SIMaskFill`: the image with its masked area (mask at least 0.5) painted black, the
+    /// input of the edit inpainting LoRA. The mask has the image's size.
+    FillMask {
+        image: SlotId,
+        mask: SlotId,
+        out: SlotId,
+    },
     /// The positive prompt (grounded on reference views if `views`), and the negative one
     /// with guidance, in one text encoder load.
     EncodeText {
@@ -426,6 +433,7 @@ impl Op {
                 v
             }
             Self::Decode { latents, .. } => vec![*latents],
+            Self::FillMask { image, mask, .. } => vec![*image, *mask],
             Self::Composite {
                 images,
                 destination,
@@ -443,6 +451,7 @@ impl Op {
             Self::LoadInput { out, .. }
             | Self::Pixel { out, .. }
             | Self::Mask { out, .. }
+            | Self::FillMask { out, .. }
             | Self::Composite { out, .. }
             | Self::EncodeText { out, .. }
             | Self::PrepareReferences { out, .. }
@@ -461,6 +470,7 @@ impl Op {
             Self::LoadInput { .. } => "LoadInput",
             Self::Pixel { .. } => "Pixel",
             Self::Mask { .. } => "Mask",
+            Self::FillMask { .. } => "FillMask",
             Self::Composite { .. } => "Composite",
             Self::EncodeText { .. } => "EncodeText",
             Self::EncodeImages { .. } => "EncodeImages",
@@ -503,7 +513,10 @@ impl Op {
             Self::Upscale { .. } => 7,
             Self::Emit { .. } => 8,
             Self::Composite { .. } => 7,
-            Self::LoadInput { .. } | Self::Pixel { .. } | Self::Mask { .. } => u8::MAX,
+            Self::LoadInput { .. }
+            | Self::Pixel { .. }
+            | Self::Mask { .. }
+            | Self::FillMask { .. } => u8::MAX,
         }
     }
 

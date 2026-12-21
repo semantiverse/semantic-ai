@@ -147,7 +147,24 @@ pub fn vision_projector() -> ModelFile {
     catalog().file("vision-projector")
 }
 
+impl ReferenceCap {
+    /// An inpainting recipe (the masked init image is the one view), not reference images.
+    pub fn inpaint(&self) -> bool {
+        semantic_image_local::reference::recipe_by_name(self.recipe).is_some_and(|r| r.inpaint)
+    }
+}
+
 impl Preset {
+    /// Whether this mode takes reference images of a character.
+    pub fn takes_references(&self) -> bool {
+        self.reference.is_some_and(|r| !r.inpaint())
+    }
+
+    /// Whether this mode inpaints with an edit recipe (an init image and a mask).
+    pub fn inpaint_mode(&self) -> bool {
+        self.reference.is_some_and(|r| r.inpaint())
+    }
+
     /// The prompt with the mode's prompt prefix.
     pub fn prompt(&self, prompt: &str) -> String {
         match self.prompt_prefix {

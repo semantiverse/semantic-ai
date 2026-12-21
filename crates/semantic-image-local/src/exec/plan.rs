@@ -230,6 +230,13 @@ fn pre_run(
             })?;
             Some((*out, Value::Mask(pixel::fit_mask(&rgb, fit)?)))
         }
+        Op::FillMask { image, mask, out } => {
+            let (Some(image), Some(Value::Mask(mask))) = (slots.get(image), slots.get(mask)) else {
+                return Ok(None);
+            };
+            let px = super::interp::pixels_of(image)?;
+            Some((*out, Value::Image(pixel::fill_mask(&px, mask)?)))
+        }
         Op::PrepareReferences {
             recipe,
             inputs,
@@ -272,6 +279,7 @@ pub fn plan(p: PlanInputs<'_>) -> Result<ExecPlan> {
             Op::LoadInput { .. }
                 | Op::Pixel { .. }
                 | Op::Mask { .. }
+                | Op::FillMask { .. }
                 | Op::PrepareReferences { .. }
         ) && let Some((slot, value)) = pre_run(&o.op, &pinned, &p)?
         {

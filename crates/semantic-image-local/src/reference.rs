@@ -27,7 +27,7 @@ use crate::Result;
 pub const MAX_REFERENCES: usize = 3;
 
 /// How a model set uses reference images (its capability, published per model × mode).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ReferenceRecipe {
     /// A stable name, part of every cache key (`reid-r32`).
     pub name: &'static str,
@@ -39,6 +39,11 @@ pub struct ReferenceRecipe {
     /// (ComfyUI's intermediates) or not (transformers ≥ 5 `hidden_states`, what the adapter
     /// was trained on). See `te::Qwen3Model::forward_taps_multimodal`.
     pub deepstack_in_taps: bool,
+    /// An inpainting recipe: the request's init image with its masked area painted black is
+    /// the one view (no reference images of its own), then the result is composited.
+    pub inpaint: bool,
+    /// How a view is sized for the VAE and vision branches.
+    pub prep: semantic_image_core::reference::RefRecipe,
 }
 
 /// ReID r32 (`yijunwang2/krea2-reid`): 384² area per view for both branches, the Krea
@@ -49,7 +54,48 @@ pub const REID: ReferenceRecipe = ReferenceRecipe {
     validated_images: 1,
     // ReID was trained with ai-toolkit 0.10.22 (transformers 5.5.3), stacking `hidden_states`.
     deepstack_in_taps: false,
+    inpaint: false,
+    prep: semantic_image_core::reference::RefRecipe {
+        total_pixels: 0.140625 * 1024.0 * 1024.0,
+        downscale_only: false,
+        snap: 16,
+        vision_max_pixels: 384.0 * 384.0,
+        vision_factor: 32,
+        vision_patch: 16,
+        vision_mean: [0.5; 3],
+        vision_std: [0.5; 3],
+    },
 };
+
+/// Inpaint edit (`Cierpliwy/krea2-inpaint-edit`): one view, the image with the area to
+/// repaint filled black, at the target's own size (the VAE branch only downscales, above 4 MP
+/// as the model card's patched Ostris node allows references above 1 MP; vision 384²),
+/// isolated reference K/V at t = 0 (trained with ai-toolkit's `kv_cache`).
+pub const INPAINT_EDIT: ReferenceRecipe = ReferenceRecipe {
+    name: "inpaint-edit",
+    max_images: 1,
+    validated_images: 1,
+    deepstack_in_taps: false,
+    inpaint: true,
+    prep: semantic_image_core::reference::RefRecipe {
+        total_pixels: 2048.0 * 2048.0,
+        downscale_only: true,
+        snap: 16,
+        vision_max_pixels: 384.0 * 384.0,
+        vision_factor: 32,
+        vision_patch: 16,
+        vision_mean: [0.5; 3],
+        vision_std: [0.5; 3],
+    },
+};
+
+/// The recipes by name.
+pub const RECIPES: [ReferenceRecipe; 2] = [REID, INPAINT_EDIT];
+
+/// A recipe by its name.
+pub fn recipe_by_name(name: &str) -> Option<ReferenceRecipe> {
+    RECIPES.into_iter().find(|r| r.name == name)
+}
 
 /// A SHA-256 digest, used as a cache key.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -108,13 +154,22 @@ impl ReferenceImage {
         source: semantic_image_core::reference::SourceImage,
         crop: Option<CropRect>,
     ) -> Result<Self> {
-        use semantic_image_core::reference::{RefLimits, RefRecipe, prepare_view};
+        Self::with_prep(source, crop, &REID.prep)
+    }
+
+    /// [`Self::new`] with a recipe's sizing.
+    pub fn with_prep(
+        source: semantic_image_core::reference::SourceImage,
+        crop: Option<CropRect>,
+        prep: &semantic_image_core::reference::RefRecipe,
+    ) -> Result<Self> {
+        use semantic_image_core::reference::{RefLimits, prepare_view};
         let limits = RefLimits {
             max_pixels: u64::MAX,
             max_side: u32::MAX,
             ..Default::default()
         };
-        let view = prepare_view(&source, crop, &RefRecipe::default(), &limits)?;
+        let view = prepare_view(&source, crop, prep, &limits)?;
         Ok(Self {
             view: std::sync::Arc::new(view),
         })

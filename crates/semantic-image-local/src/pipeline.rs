@@ -70,6 +70,8 @@ pub struct ReferencePaths {
     pub adapter_strength: f32,
     /// The Qwen3-VL vision projector (`mmproj-…-F16.gguf`).
     pub vision: PathBuf,
+    /// How the adapter takes its views ([`crate::reference::REID`] for the ReID adapter).
+    pub recipe: crate::ReferenceRecipe,
 }
 
 /// Which models stay loaded between [`Txt2Img::generate`] calls.
@@ -842,10 +844,7 @@ impl ModelLoader for Krea2Loader {
     }
 
     fn reference_recipe(&self) -> Option<crate::ReferenceRecipe> {
-        self.paths
-            .reference
-            .as_ref()
-            .map(|_| crate::reference::REID)
+        self.paths.reference.as_ref().map(|r| r.recipe)
     }
 
     fn vision_encoder(&self, opts: &PipelineOptions) -> Result<crate::BoxVisionEncoder> {
@@ -1447,6 +1446,23 @@ impl Txt2Img {
                 ));
             }
         }
+        if let Some(recipe) = self.loader.reference_recipe().filter(|r| r.inpaint) {
+            if req.mask.is_none() {
+                return Err(Error::invalid_input(
+                    "this mode repaints a masked area: give an init image and a mask",
+                ));
+            }
+            if !req.references.is_empty() || !req.ref_images.is_empty() {
+                return Err(Error::invalid_input(format!(
+                    "the {} recipe takes no reference images (the masked init image is its \
+                     reference)",
+                    recipe.name
+                )));
+            }
+            if !req.unguided() {
+                return Err(Error::unsupported("inpainting with this mode needs cfg 1"));
+            }
+        }
         if !req.ref_images.is_empty() && !self.opts.experimental_ref_latents {
             // Plan §16.2: reference workflows also need the Qwen3-VL vision path, the edit
             // template and a LoRA; reference latents alone would silently not follow the
@@ -1643,6 +1659,9 @@ impl GenerateRequest {
                 MaskDesc {
                     input: MASK_INPUT.into(),
                     blur: m.blur,
+                    edit: crate::reference::recipe_by_name(recipe)
+                        .filter(|r| r.inpaint)
+                        .map(|r| r.name.to_string()),
                 }
             });
             InitDesc {

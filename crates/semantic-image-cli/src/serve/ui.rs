@@ -246,6 +246,7 @@ pub(super) async fn generate(
             Some(image)
         }
     };
+    super::inpaint_target(&state.cfg, &mut ui.params, ui.mask_image.is_some())?;
     let (preset, mut req, n, _) = build(&state.cfg, &ui.params, init.as_ref())?;
     super::check_references(&state.cfg, preset, ui.reference_images.len())?;
     if !ui.reference_images.is_empty() {
@@ -314,6 +315,7 @@ pub(super) async fn generate(
     let shape = JobShape {
         // Reference modes are timed on their own (more tokens per step).
         model: match p.reference {
+            // Reference and inpainting modes.
             Some(_) => p.name.to_string(),
             None => p.model.to_string(),
         },

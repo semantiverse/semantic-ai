@@ -75,6 +75,16 @@ files:
       revision: da2d32b1aaaa62fdba496e3d1bec856cc94238c3
     size_gb: 0.23
 
+  inpaint-adapter:
+    # Krea 2 inpaint edit (v2 512px, step 17500, rank 64; Krea 2 community license): repaints
+    # the black-filled area of a reference image.
+    kind: adapter
+    hf:
+      repo: Cierpliwy/krea2-inpaint-edit
+      path: krea2_inpaint_edit_v2_17500.safetensors
+      revision: 30b1c7cf9eab338239c4a50ea331218f4e0ce2d1
+    size_gb: 0.46
+
   moss-te:
     # MOSS-Image's text encoder, Qwen3.5-9B (Comfy-Org repackage, int8 ConvRot; converted once
     # to a Q8_0 GGUF of the language model on first use). The bf16 file loads too.
@@ -143,6 +153,15 @@ references:
     adapter_strength: 1.0
     vision: vision-projector
     max_images: 3
+    validated_images: 1
+  inpaint:
+    # Inpainting with the edit LoRA on Krea 2 Turbo checkpoints: the init image with the masked
+    # area painted black is the one view, at the output size; the result is composited.
+    recipe: inpaint-edit
+    adapter: inpaint-adapter
+    adapter_strength: 1.0
+    vision: vision-projector
+    max_images: 1
     validated_images: 1
 
 # Example prompts in each model's recommended style (model cards, Civitai descriptions and
@@ -221,6 +240,19 @@ modes:
     scheduler: simple
     shift: 1.15
     reference: reid
+  krea2-inpaint:
+    # Krea 2 Turbo checkpoints with the inpaint edit LoRA (its example workflow: Turbo 8 steps,
+    # cfg 1, the Ostris edit patch with kv_cache).
+    name: inpaint
+    description: >-
+      Repaints the masked area of an image (Krea 2 inpaint edit LoRA): describe what should be
+      there; the rest of the image is kept pixel for pixel. 8 Euler / simple steps at cfg 1.
+    steps: 8
+    cfg: 1.0
+    sampler: euler
+    scheduler: simple
+    shift: 1.15
+    reference: inpaint
   anima-quality:
     # Anima base and its finetunes without guidance distillation.
     name: quality
@@ -312,7 +344,7 @@ models:
       kind: dit
       hf: { repo: molbal/krea2-gguf, path: krea2_turbo_bf16-Q4_0.gguf }
       size_gb: 8.3
-    modes: [krea2-turbo, krea2-fast, krea2-reference]
+    modes: [krea2-turbo, krea2-fast, krea2-reference, krea2-inpaint]
     prompt: krea2
 
   - id: krea2raw

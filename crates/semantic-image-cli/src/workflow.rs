@@ -187,6 +187,17 @@ pub fn model_paths(ops: &OpGraph, models_dir: Option<&Path>, offline: bool) -> R
                 adapter: path(&r.adapter)?,
                 adapter_strength: r.strength,
                 vision: path(r.vision.as_ref().context("no vision tower")?)?,
+                // The recipe the workflow's reference set names (ReID without one).
+                recipe: match ops.ops.iter().find_map(|o| match &o.op {
+                    semantic_image_core::workflow::Op::PrepareReferences { recipe, .. } => {
+                        Some(recipe.as_str())
+                    }
+                    _ => None,
+                }) {
+                    Some(name) => semantic_image_local::reference::recipe_by_name(name)
+                        .with_context(|| format!("unknown reference recipe {name:?}"))?,
+                    None => semantic_image_local::reference::REID,
+                },
             }),
             None => None,
         },
@@ -361,15 +372,36 @@ pub fn default_te(family: ModelFamily) -> presets::ModelFile {
     }
 }
 
-/// The ComfyUI workflow of a preset (reference modes get one `ref_1` view).
+fn inpaint_recipe(name: &str) -> bool {
+    semantic_image_local::reference::recipe_by_name(name).is_some_and(|r| r.inpaint)
+}
+
+/// The ComfyUI workflow of a preset (reference modes get one `ref_1` view; inpainting modes
+/// an `init` image and a `mask`).
 pub fn preset_graph(preset: &presets::Preset) -> Graph {
     let mut req = preset_request(preset);
-    let (mut job, _) = req.clone().as_description(1, "reid-r32");
-    if let Some(r) = &preset.reference {
+    let recipe = preset.reference.as_ref().map_or("reid-r32", |r| r.recipe);
+    let (mut job, _) = req.clone().as_description(1, recipe);
+    if let Some(r) = preset
+        .reference
+        .as_ref()
+        .filter(|_| !inpaint_recipe(recipe))
+    {
         job.references = Some(build::RefDesc {
             recipe: r.recipe.to_string(),
             inputs: vec![build::ref_input(0)],
             crops: vec![None],
+        });
+    }
+    if inpaint_recipe(recipe) {
+        job.init = Some(build::InitDesc {
+            input: build::INIT_INPUT.into(),
+            strength: 1.0,
+            mask: Some(build::MaskDesc {
+                input: build::MASK_INPUT.into(),
+                blur: semantic_image_local::DEFAULT_MASK_BLUR,
+                edit: Some(recipe.to_string()),
+            }),
         });
     }
     req.seed = 0;
@@ -383,7 +415,8 @@ pub fn request_outline(
     n: u32,
     preset: &presets::Preset,
 ) -> Option<semantic_image_local::exec::PlanOutline> {
-    let (mut job, _) = req.as_description(n, "reid-r32");
+    let recipe = preset.reference.as_ref().map_or("reid-r32", |r| r.recipe);
+    let (mut job, _) = req.as_description(n, recipe);
     if let (Some(r), Some(refs)) = (&preset.reference, job.references.as_mut()) {
         refs.recipe = r.recipe.to_string();
     }

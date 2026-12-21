@@ -119,30 +119,48 @@
       <details class="field" id="init-box">
         <summary>Init image (img2img, inpainting)</summary>
         <div class="init">
-          <input id="init-file" type="file" accept="image/png,image/jpeg,image/webp">
+          <div class="init-source">
+            <input id="init-file" type="file" accept="image/png,image/jpeg,image/webp">
+            <button type="button" id="init-paste" class="small" hidden>Paste image</button>
+          </div>
+          <div class="hint" id="init-paste-hint">Or paste an image (Ctrl+V / ⌘V).</div>
           <div id="init-preview" class="init-preview" hidden>
             <div class="mask-editor" id="mask-editor">
               <img id="init-img" alt="Init image">
               <canvas id="mask-canvas" aria-label="Inpainting mask: paint over the area to change"></canvas>
+              <div id="brush-cursor" class="brush-cursor" hidden></div>
+              <button type="button" id="mask-fullscreen" class="mask-fullscreen" title="Paint the mask full screen" aria-label="Paint the mask full screen">
+                <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><path d="M4 9V4h5M15 4h5v5M20 15v5h-5M9 20H4v-5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+              </button>
             </div>
-            <div class="mask-tools">
+            <div class="mask-tools" id="mask-tools">
               <label class="check"><input id="mask-erase" type="checkbox"> Erase</label>
-              <label for="mask-brush" class="mask-brush">Brush <input id="mask-brush" type="range" min="4" max="120" step="2" value="32"></label>
+              <label for="mask-brush" class="mask-brush">Brush <input id="mask-brush" type="range" min="2" max="200" step="1" value="32"></label>
               <button type="button" id="mask-clear" class="link small">Clear mask</button>
               <button type="button" id="init-clear" class="link small">Remove image</button>
             </div>
             <div class="hint" id="mask-hint">Paint over the area to change (inpainting): the rest of
               the image stays exactly as it is. Without a mask the whole image is
               transformed (img2img).</div>
+            <div id="inpaint-method-box" hidden>
+              <label for="inpaint-method">Inpainting method</label>
+              <select id="inpaint-method">
+                <option value="edit">Inpaint LoRA (recommended)</option>
+                <option value="mask">Masked sampling (this mode)</option>
+              </select>
+              <div class="hint" id="inpaint-method-hint"></div>
+            </div>
             <div id="mask-blur-box" hidden>
               <label for="mask-blur">Mask edge blur <output id="mask-blur-out">8</output> px</label>
               <input id="mask-blur" type="range" min="0" max="64" step="1" value="8">
             </div>
           </div>
-          <label for="strength">Strength <output id="strength-out">0.60</output></label>
-          <input id="strength" type="range" min="0" max="1" step="0.05" value="0.6">
-          <div class="hint">How much of the schedule runs: lower keeps more of the image. With a
-            mask, 1 repaints the area from scratch; lower keeps its shapes and colors.</div>
+          <div id="strength-box">
+            <label for="strength">Strength <output id="strength-out">0.60</output></label>
+            <input id="strength" type="range" min="0" max="1" step="0.05" value="0.6">
+            <div class="hint">How much of the schedule runs: lower keeps more of the image. With a
+              mask, 1 repaints the area from scratch; lower keeps its shapes and colors.</div>
+          </div>
         </div>
       </details>
 
@@ -232,6 +250,15 @@
       <div id="history" class="history"></div>
     </section>
   </main>
+
+  <dialog id="mask-dialog" class="mask-dialog" aria-label="Paint the inpainting mask">
+    <div class="mask-dialog-stage" id="mask-dialog-stage"></div>
+    <div class="mask-dialog-bar">
+      <div id="mask-dialog-tools"></div>
+      <span class="hint">[ and ] change the brush size</span>
+      <button type="button" id="mask-dialog-done" class="primary">Done</button>
+    </div>
+  </dialog>
 
   <dialog id="crop-dialog" class="crop-dialog" aria-label="Crop reference image">
     <p class="hint">Drag a rectangle around the part to use (e.g. face, hair and some upper

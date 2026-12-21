@@ -196,7 +196,7 @@ These are the **native `SI*` nodes**, for exact semantics of ours that Comfy has
 |---|---|---|
 | `SIFitCover` | `image`, `width`, `height` → Image | Today's `fit_cover`: center-crop to aspect, box-filter by integer factor, then bicubic. Used for init images. |
 | `SIFitReference` | `image`, `max_pixels`, `count` → Image | Today's `ref_size` + `fit_cover` for joint ref latents. |
-| `SIReferenceSet` | `recipe∈{reid-r32}`, `images` (1..=max as `image_1..image_N` Image inputs), `crop_i` (opt Str "x,y,w,h") → RefSet | The ordered reference views. It is `reference::prepare` with the recipe, so it keeps the recipe's EXIF, alpha (`AlphaMode::Drop` for ReID), size and min-side/aspect limits. |
+| `SIReferenceSet` | `recipe∈{reid-r32, inpaint-edit}`, `images` (1..=max as `image_1..image_N` Image inputs), `crop_i` (opt Str "x,y,w,h") → RefSet | The ordered reference views. It is `reference::prepare` with the recipe, so it keeps the recipe's EXIF, alpha (`AlphaMode::Drop` for ReID), size and min-side/aspect limits. |
 | `SIReferenceEncode` | `clip`, `vae`, `refs: RefSet`, `text` → Conditioning | A prompt grounded on the views through the recipe's template, plus the isolated reference K/V for the sampler. |
 | `SIReferenceAdapter` | `model`, `adapter_name`, `strength`, `vision_name` → Model | Attaches the recipe's adapter **unmerged** (`ReferencePaths`) and names the vision tower. |
 

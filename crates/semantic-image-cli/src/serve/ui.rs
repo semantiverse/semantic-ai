@@ -295,7 +295,7 @@ pub(super) async fn generate(
             }
             None => None,
         };
-        super::set_init(&mut req, image, mask, &ui.params)?;
+        super::set_init(&state.cfg, preset, &mut req, image, mask, &ui.params)?;
     }
     let model_set = state.cfg.registry.job_target(preset)?;
     let loras = super::request_loras(&state.cfg, &ui.params)?;

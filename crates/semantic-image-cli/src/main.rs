@@ -326,6 +326,14 @@ struct GenerateArgs {
     #[arg(long, default_value_t = semantic_image_local::DEFAULT_MASK_BLUR, requires = "mask")]
     mask_blur: u32,
 
+    /// Inpainting: generate the whole image at its own size (the output size options do not
+    /// apply) or only a region around the mask (as much of the image as the model's native
+    /// resolution holds at 1:1, for context); either way the result is pasted into the
+    /// original image. Not with --upscale (the output size then
+    /// applies, as for img2img).
+    #[arg(long, value_enum, default_value_t = InpaintAreaArg::Image, requires = "mask")]
+    inpaint_area: InpaintAreaArg,
+
     /// A photo of the character (PNG or JPEG) for a reference mode such as
     /// `krea2turbo-reference`: one character; repeat for more views of the same character (up
     /// to 3, in order; more than one is experimental). Append `#crop=x,y,width,height` to use
@@ -783,6 +791,17 @@ enum SchedulerArg {
     Beta,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum InpaintAreaArg {
+    /// The whole image at its own size.
+    Image,
+    /// A region around the mask at the model's resolution (more detail for small areas).
+    Mask,
+}
+
+/// The largest generation side of CLI inpainting.
+const INPAINT_MAX_SIDE: u32 = 4096;
+
 #[derive(Clone, Copy, ValueEnum)]
 enum MultiResArg {
     /// Upscale the denoised low-resolution image and add fresh noise.
@@ -1200,6 +1219,44 @@ fn generate(args: &GenerateArgs, device: DeviceArg, models_dir: Option<&Path>) -
         models_dir,
         args.models.offline,
     )?;
+    if let (Some(init), Some(mask)) = (&req.init_image, &req.mask) {
+        use semantic_image_local::inpaint::{InpaintArea, prepare};
+        let area = match args.inpaint_area {
+            InpaintAreaArg::Image => InpaintArea::Image,
+            InpaintAreaArg::Mask => InpaintArea::Mask,
+        };
+        match req.upscale {
+            Some(_) if area == InpaintArea::Mask => {
+                bail!("--inpaint-area mask cannot be combined with --upscale")
+            }
+            Some(_) => {}
+            None => {
+                let p = prepare(
+                    &init.image,
+                    &mask.image,
+                    mask.blur,
+                    area,
+                    preset.width as u64 * preset.height as u64,
+                    INPAINT_MAX_SIDE,
+                )?;
+                eprintln!(
+                    "inpainting       {}x{} at {}x{}",
+                    p.stitch.rect.2, p.stitch.rect.3, p.width, p.height
+                );
+                req.width = p.width;
+                req.height = p.height;
+                req.init_image = Some(InitImage {
+                    image: p.init,
+                    strength: init.strength,
+                });
+                req.mask = Some(semantic_image_local::InpaintMask {
+                    image: p.mask,
+                    blur: p.blur,
+                });
+                req.stitch = Some(p.stitch);
+            }
+        }
+    }
     for (label, path) in [
         ("diffusion model", &paths.dit),
         ("text encoder", &paths.text_encoder),

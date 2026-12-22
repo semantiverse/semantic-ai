@@ -270,6 +270,7 @@ function upscaleFactor() {
 /// whether the model downloads first.
 function syncUpscale() {
   if (!state.config) return;
+  syncMaskUi();
   const factor = upscaleFactor();
   const ups = (state.config.upscalers || []).filter((u) => factor > 1 && u.scale % factor === 0);
   const select = $("upscale-model");
@@ -359,6 +360,9 @@ function readForm() {
     if (mask) {
       params.mask_image = mask;
       params.mask_blur = Number($("mask-blur").value);
+      if (upscaleFactor() === 1 && $("inpaint-area").value !== "image") {
+        params.inpaint_area = $("inpaint-area").value;
+      }
       const mode = inpaintModeOf(currentPreset());
       if (mode) params.inpaint = edit ? "edit" : "mask";
       if (edit && mode !== currentPreset()) {
@@ -431,6 +435,7 @@ function reuse(item) {
       $("mask-blur-out").value = p.mask_blur;
     }
     if (p.inpaint) $("inpaint-method").value = p.inpaint;
+    $("inpaint-area").value = p.inpaint_area || "image";
     if (p.strength == null) $("strength").value = 1;
     $("strength-out").value = Number($("strength").value).toFixed(2);
     syncMaskUi();
@@ -717,6 +722,12 @@ function syncMaskUi() {
   const mode = inpaintModeOf(p);
   $("mask-blur-box").hidden = !painted;
   $("mask-clear").disabled = !painted;
+  // Inpainting keeps the image's size (with upscaling the size fields still apply).
+  const upscaled = state.config ? upscaleFactor() > 1 : false;
+  const keepSize = painted && !upscaled;
+  for (const id of ["size", "width", "height"]) $(id).disabled = keepSize;
+  $("size-hint").hidden = !keepSize;
+  $("inpaint-area-box").hidden = !keepSize;
   // A choice only when the selected mode is not the inpainting mode itself.
   $("inpaint-method-box").hidden = !painted || !mode || !!(p && p.inpaint);
   if (mode && p && !p.inpaint) {
@@ -1489,6 +1500,7 @@ function showInViewer(item) {
       [
         p.inpaint === "edit" || p.strength == null ? "inpaint LoRA" : `strength ${Number(p.strength).toFixed(2)}`,
         p.mask_image ? `edge blur ${p.mask_blur ?? 8} px` : null,
+        p.inpaint_area === "mask" ? "around the mask" : null,
       ]
         .filter(Boolean)
         .join(", "),

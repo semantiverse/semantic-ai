@@ -220,6 +220,9 @@ pub struct GenerateRequest {
     /// Inpainting (with [`Self::init_image`]): regenerate only the masked area. The strength
     /// may then be 1 (the masked area from pure noise).
     pub mask: Option<InpaintMask>,
+    /// Inpainting on a region of a larger image ([`crate::inpaint`]): every output is resized
+    /// back and blended into the original. Not with upscaling.
+    pub stitch: Option<crate::inpaint::Stitch>,
     /// Reference views for character consistency, in order (`REFERENCE_PLAN.md`; needs a
     /// model set with a [`crate::ReferenceRecipe`]). Decoded and oriented RGB.
     pub references: Vec<crate::reference::ReferenceImage>,
@@ -270,6 +273,7 @@ impl Default for GenerateRequest {
             multires: None,
             init_image: None,
             mask: None,
+            stitch: None,
             references: Vec::new(),
             ref_images: Vec::new(),
             ref_method: RefMethod::default(),
@@ -1207,7 +1211,12 @@ impl Txt2Img {
         }
         cancel.check()?;
         let (ops, inputs) = self.compile_request(req, count)?;
-        self.run_ops(&ops, &inputs, progress, cancel, on_image)?;
+        match &req.stitch {
+            Some(s) => self.run_ops(&ops, &inputs, progress, cancel, &mut |i, image| {
+                on_image(i, s.apply(&image))
+            })?,
+            None => self.run_ops(&ops, &inputs, progress, cancel, on_image)?,
+        }
         tracing::info!("generated {count} in {:.1?}", started.elapsed());
         Ok(())
     }
@@ -1439,6 +1448,11 @@ impl Txt2Img {
             }
             if mask.blur > 256 {
                 return Err(Error::invalid_input("the mask blur must be at most 256"));
+            }
+            if req.stitch.is_some() && req.upscale.is_some() {
+                return Err(Error::unsupported(
+                    "upscaling an inpainting result pasted into a larger image",
+                ));
             }
             if req.multires.is_some() {
                 return Err(Error::unsupported(

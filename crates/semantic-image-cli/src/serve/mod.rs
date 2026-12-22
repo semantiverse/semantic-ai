@@ -22,7 +22,11 @@
 //!   [`semantic_image_local::DEFAULT_MASK_BLUR`]) softens the seam. On a model with an
 //!   inpainting mode (`krea2turbo-inpaint`: the Krea 2 inpaint edit LoRA, far better at adding
 //!   or replacing objects) a masked edit runs that mode, which ignores the strength;
-//!   `inpaint=mask` (extension) keeps the chosen mode's masked sampling instead.
+//!   `inpaint=mask` (extension) keeps the chosen mode's masked sampling instead. Inpainting
+//!   keeps the image's own size (`size` does not apply) and pastes the result into the
+//!   original; `inpaint_area=mask` (extension) generates only a region around the mask: as
+//!   much of the image as the model's native resolution holds at 1:1, for context (more
+//!   detail for small areas of large images).
 //! - `GET /v1/models`, `GET /v1/models/{id}`: the served presets.
 //! - `GET /v1/images/{file}`: images of `response_format=url`, held in memory only (random
 //!   128-bit ids, no key needed; expire after a TTL, LRU-evicted beyond a size cap, then 404).
@@ -382,6 +386,9 @@ struct Params {
     /// Inpainting (with a mask): `edit` (the model's inpainting mode, the default when it
     /// has one) or `mask` (masked sampling with the chosen mode).
     inpaint: Option<String>,
+    /// Inpainting: `image` (the whole image at its own size, the default) or `mask` (the
+    /// largest region around the mask at the model's native resolution, 1:1, pasted back).
+    inpaint_area: Option<String>,
     strength: Option<f32>,
     /// Inpainting: the blur of the mask's edge in pixels.
     mask_blur: Option<u32>,
@@ -437,6 +444,7 @@ impl Params {
             }
             "image_mode" => self.image_mode = Some(value),
             "inpaint" => self.inpaint = Some(value),
+            "inpaint_area" => self.inpaint_area = Some(value),
             "lora" => self.lora = Some(value),
             "strength" => self.strength = Some(num("strength", &value)?),
             "mask_blur" => self.mask_blur = Some(num("mask_blur", &value)?),
@@ -1349,7 +1357,7 @@ async fn edits(
         Some(bytes) => Some(decode_mask(&state.cfg, bytes, &image, &params, "mask").await?),
         None => None,
     };
-    set_init(&mut req, image, mask, &params)?;
+    set_init(&state.cfg, preset, &mut req, image, mask, &params)?;
     let loras = request_loras(&state.cfg, &params)?;
     let images = run_job(&state, permit, preset, req, n, loras).await?;
     respond(&state, &headers, images, url, preset).await
@@ -1391,11 +1399,35 @@ async fn decode_mask(
 
 /// Sets the init image (img2img) and the optional inpainting mask of a request.
 fn set_init(
+    cfg: &ServeConfig,
+    preset: usize,
     req: &mut GenerateRequest,
     image: RgbImage,
     mask: Option<semantic_image_local::InpaintMask>,
     params: &Params,
 ) -> Result<(), ApiError> {
+    use semantic_image_local::inpaint::{self, InpaintArea};
+    let area = match params.inpaint_area.as_deref() {
+        None => InpaintArea::Image,
+        Some(s) => InpaintArea::parse(s).ok_or_else(|| {
+            ApiError::invalid(
+                "inpaint_area",
+                format!("invalid inpaint_area {s:?}; expected image or mask"),
+            )
+        })?,
+    };
+    if mask.is_none() && params.inpaint_area.is_some() {
+        return Err(ApiError::invalid(
+            "inpaint_area",
+            "inpaint_area needs a mask",
+        ));
+    }
+    if area == InpaintArea::Mask && req.upscale.is_some() {
+        return Err(ApiError::invalid(
+            "inpaint_area",
+            "inpaint_area=mask cannot be combined with upscale",
+        ));
+    }
     let strength = params.strength.unwrap_or(match mask {
         Some(_) => DEFAULT_INPAINT_STRENGTH,
         None => DEFAULT_STRENGTH,
@@ -1413,8 +1445,38 @@ fn set_init(
         // The preset's multi-resolution sampling does not combine with a mask: one pass.
         req.multires = None;
     }
-    req.init_image = Some(InitImage { image, strength });
-    req.mask = mask;
+    match mask {
+        // Inpainting keeps the image's own size (or works around the mask at the model's
+        // resolution) and pastes the result into the original; `size` does not apply. With
+        // upscaling the result stays at the requested size.
+        Some(m) if req.upscale.is_none() => {
+            let p = cfg.registry.preset(preset);
+            let prepared = inpaint::prepare(
+                &image,
+                &m.image,
+                m.blur,
+                area,
+                p.width as u64 * p.height as u64,
+                cfg.max_side,
+            )
+            .map_err(|e| ApiError::invalid("mask", e.to_string()))?;
+            req.width = prepared.width;
+            req.height = prepared.height;
+            req.init_image = Some(InitImage {
+                image: prepared.init,
+                strength,
+            });
+            req.mask = Some(semantic_image_local::InpaintMask {
+                image: prepared.mask,
+                blur: prepared.blur,
+            });
+            req.stitch = Some(prepared.stitch);
+        }
+        mask => {
+            req.init_image = Some(InitImage { image, strength });
+            req.mask = mask;
+        }
+    }
     Ok(())
 }
 

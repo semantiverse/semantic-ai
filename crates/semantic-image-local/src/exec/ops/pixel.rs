@@ -64,7 +64,7 @@ pub fn fit_mask(image: &RgbImage, fit: &MaskFit) -> Result<Tensor> {
 }
 
 /// A separable Gaussian blur of a `w x h` plane (edges clamped); `sigma` in pixels.
-fn blur_plane(m: &mut [f32], w: usize, h: usize, sigma: f32) {
+pub(crate) fn blur_plane(m: &mut [f32], w: usize, h: usize, sigma: f32) {
     if sigma <= 0.0 {
         return;
     }

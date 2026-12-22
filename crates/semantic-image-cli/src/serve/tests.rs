@@ -616,6 +616,67 @@ async fn edits_inpaint_with_a_mask() {
 }
 
 #[tokio::test]
+async fn inpainting_keeps_the_image_size() {
+    let h = harness(2, None);
+    // Not multiples of 16, and another aspect than the requested size.
+    let (w, hh) = (100usize, 60usize);
+    let image = png(
+        w as u32,
+        hh as u32,
+        |x, y| [(x * 2) as u8, (y * 4) as u8, 90],
+        None,
+    );
+    let inside = |x: u32, y: u32| (70..90).contains(&x) && (20..40).contains(&y);
+    let mask = png(
+        w as u32,
+        hh as u32,
+        |x, y| if inside(x, y) { [255; 3] } else { [0; 3] },
+        None,
+    );
+    let src = crate::input::decode_image(&image, 1 << 24, 1 << 24).unwrap();
+    for area in ["image", "mask"] {
+        let fields = [
+            ("prompt", "p"),
+            ("size", "1024x1024"),
+            ("steps", "2"),
+            ("mask_blur", "0"),
+            ("inpaint_area", area),
+        ];
+        let files = [("image", image.clone()), ("mask", mask.clone())];
+        let (status, v) = call(&h.app, multipart(&fields, &files)).await;
+        assert_eq!(status, StatusCode::OK, "{area}: {v}");
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(v["data"][0]["b64_json"].as_str().unwrap())
+            .unwrap();
+        let out = crate::input::decode_image(&bytes, 1 << 24, 1 << 24).unwrap();
+        assert_eq!((out.width, out.height), (w as u32, hh as u32), "{area}");
+        // Outside the mask: the original pixels.
+        let mut changed = false;
+        for y in 0..hh {
+            for x in 0..w {
+                let i = (y * w + x) * 3;
+                if inside(x as u32, y as u32) {
+                    changed |= out.data[i..i + 3] != src.data[i..i + 3];
+                } else {
+                    assert_eq!(out.data[i..i + 3], src.data[i..i + 3], "{area} at {x},{y}");
+                }
+            }
+        }
+        assert!(changed, "{area}");
+    }
+    let (status, v) = call(
+        &h.app,
+        multipart(
+            &[("prompt", "p"), ("inpaint_area", "corner")],
+            &[("image", image.clone()), ("mask", mask.clone())],
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{v}");
+    assert_eq!(error_of(&v).1, Some("inpaint_area"), "{v}");
+}
+
+#[tokio::test]
 async fn edits_inpaint_with_the_models_inpainting_mode() {
     let h = harness(2, None);
     let image = png(64, 64, |x, y| [(x * 4) as u8, (y * 4) as u8, 90], None);

@@ -58,6 +58,8 @@
           <span class="times">×</span>
           <input id="height" type="number" min="64" step="16" value="1024" aria-label="Height">
         </div>
+        <div class="hint" id="size-hint" hidden>Inpainting keeps the init image's own size (the
+          result is the whole image with the masked area repainted).</div>
         <div class="row upscale-row" id="upscale-box" hidden>
           <label for="upscale" class="inline-label">Upscale</label>
           <select id="upscale">
@@ -149,6 +151,17 @@
                 <option value="mask">Masked sampling (this mode)</option>
               </select>
               <div class="hint" id="inpaint-method-hint"></div>
+            </div>
+            <div id="inpaint-area-box" hidden>
+              <label for="inpaint-area">Area to generate</label>
+              <select id="inpaint-area">
+                <option value="image">Whole image, at its own size</option>
+                <option value="mask">Around the mask, at the model's resolution</option>
+              </select>
+              <div class="hint">"Around the mask" generates the largest region around the painted
+                area that the model takes at full detail (its native resolution, about 1 megapixel),
+                as context, and pastes the result back: more detail for small areas of large images,
+                and faster. Smaller images are used whole.</div>
             </div>
             <div id="mask-blur-box" hidden>
               <label for="mask-blur">Mask edge blur <output id="mask-blur-out">8</output> px</label>

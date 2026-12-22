@@ -13,6 +13,7 @@ pub mod attention;
 pub mod convert;
 pub mod dit;
 pub mod exec;
+pub mod inpaint;
 pub mod lora;
 pub mod memory;
 pub mod model;
